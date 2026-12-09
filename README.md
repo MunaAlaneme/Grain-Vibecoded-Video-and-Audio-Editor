@@ -4,6 +4,10 @@ https://github.com/NatronGitHub/openfx-misc
 
 https://github.com/acasoq-web/BananaV
 
+https://github.com/aardappel/goose
+
+AI made it look like Audacity (Audio Editor), Vegas Pro, DaVinci Resolve, Wondershare Filmora, BananaV, Kdenlive, and CapCut. Therefore, AI did all the work while I only made the logo and splash screen images. At least 0.00001% human out of the 99.99999% AI-ness, so fully AI.
+
 
 Programs Used:
 

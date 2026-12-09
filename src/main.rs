@@ -1239,6 +1239,10 @@ struct AudioState {
     fx_rx: Option<std::sync::mpsc::Receiver<Result<AudioFxLoad, String>>>,
     /// Separate Audio FX popup window.
     audio_fx_popup_open: bool,
+    /// Locked window sizes for the floating Audio FX rack and popup. egui
+    /// cannot auto-grow them to content; only the in-window grip resizes them.
+    audio_fx_rack_size: egui::Vec2,
+    audio_fx_popup_size: egui::Vec2,
 }
 
 /// Vegas-style New Project properties.
@@ -1589,6 +1593,9 @@ struct GrainApp {
     /// Generator-clip insertion settings for the Media Generator dock tab.
     gen_clip_dur: f32,
     gen_clip_track: usize,
+    /// Vegas/BananaV "Quantize to Frames": when on, user-driven time changes
+    /// (playhead seeks / moves) snap to the project frame grid.
+    quantize_to_frames: bool,
     /// Premiere/Filmora-style timeline interaction state (tools, snap, drag).
     timeline_ui: TimelineUi,
     /// Last hovered drop lane/time for media-bin drops onto the timeline.
@@ -1771,6 +1778,7 @@ impl Default for AudioState {
             processing: false, progress: 0.0, done: false, status: String::new(),
             fx_loading: false, fx_paused: false, fx_cancel_requested: false,
             fx_loading_status: String::new(), fx_rx: None, audio_fx_popup_open: false,
+            audio_fx_rack_size: vec2(460.0, 560.0), audio_fx_popup_size: vec2(360.0, 420.0),
         }
     }
 }
@@ -1811,6 +1819,7 @@ impl Default for GrainApp {
             gen_clip_dur: 4.0,
             gen_clip_track: 0,
             timeline_ui: TimelineUi::default(),
+            quantize_to_frames: true,
             tl_drop_target: None,
             selected_fx: None,
             media_info_cache: std::collections::HashMap::new(),
@@ -4836,6 +4845,24 @@ fn rasterize_svg_icon(ctx: &egui::Context, name: &str, svg: &[u8], px: u32) -> O
     Some(ctx.load_texture(format!("icon_svg_{name}"), image, egui::TextureOptions::default()))
 }
 
+/// Explicit resize grip for the floating Audio FX windows. Their sizes are
+/// locked in state (egui window min == max) so content can never auto-grow them;
+/// dragging this grip is the only way the user changes the size.
+fn audio_fx_resize_grip(ui: &mut Ui, size: &mut egui::Vec2, max: egui::Vec2) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::drag());
+    let _ = resp.clone().on_hover_text("Drag to resize Audio FX window");
+    let p = ui.painter().clone();
+    let col = if resp.hovered() || resp.dragged() { ACCENT } else { SUB };
+    p.line_segment([pos2(rect.right() - 2.0, rect.bottom() - 9.0), pos2(rect.right() - 2.0, rect.bottom() - 2.0)], Stroke::new(1.5, col));
+    p.line_segment([pos2(rect.right() - 9.0, rect.bottom() - 2.0), pos2(rect.right() - 2.0, rect.bottom() - 2.0)], Stroke::new(1.5, col));
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        size.x = (size.x + d.x).clamp(300.0, max.x);
+        size.y = (size.y + d.y).clamp(240.0, max.y);
+        ui.ctx().request_repaint();
+    }
+}
+
 impl GrainApp {
     fn ensure_assets(&mut self, ctx: &egui::Context) {
         if self.assets_ready {
@@ -4940,6 +4967,10 @@ impl GrainApp {
                 ("clear", include_bytes!("../assets/icons/clear.svg")),
                 ("undo", include_bytes!("../assets/icons/undo.svg")),
                 ("redo", include_bytes!("../assets/icons/redo.svg")),
+                ("win_min", include_bytes!("../assets/icons/win_min.svg")),
+                ("win_max", include_bytes!("../assets/icons/win_max.svg")),
+                ("win_restore", include_bytes!("../assets/icons/win_restore.svg")),
+                ("win_close", include_bytes!("../assets/icons/win_close.svg")),
             ];
             const ICON_PNGS: &[(&str, &[u8])] = &[
                 ("new", include_bytes!("../assets/icons/new.png")),
@@ -4969,6 +5000,10 @@ impl GrainApp {
                 ("clear", include_bytes!("../assets/icons/clear.png")),
                 ("undo", include_bytes!("../assets/icons/undo.png")),
                 ("redo", include_bytes!("../assets/icons/redo.png")),
+                ("win_min", include_bytes!("../assets/icons/win_min.png")),
+                ("win_max", include_bytes!("../assets/icons/win_max.png")),
+                ("win_restore", include_bytes!("../assets/icons/win_restore.png")),
+                ("win_close", include_bytes!("../assets/icons/win_close.png")),
             ];
             for (name, svg) in ICON_SVGS {
                 if let Some(tex) = rasterize_svg_icon(ctx, name, svg, 96) {
@@ -5405,8 +5440,12 @@ impl GrainApp {
     }
 
     fn seek_transport(&mut self, t: f32) {
-        let vt = t.clamp(0.0, self.video.total());
-        let at = t.clamp(0.0, self.audio.duration.max(vt));
+        // "Quantize to Frames" (Vegas/BananaV option): user-driven seeks move
+        // to the project frame grid while the toggle is on; off keeps exact time.
+        let fps = self.video.fps.max(1.0);
+        let qt = if self.quantize_to_frames { ((t * fps).round()) / fps } else { t };
+        let vt = qt.clamp(0.0, self.video.total());
+        let at = qt.clamp(0.0, self.audio.duration.max(vt));
         self.video.playhead = vt;
         self.audio.playhead = at;
         self.video.dirty = true;
@@ -5520,6 +5559,21 @@ impl GrainApp {
                 MarlettGlyph::Close => { let a = rect.shrink(inset); p.line_segment([a.left_top(), a.right_bottom()], s); p.line_segment([a.right_top(), a.left_bottom()], s); }
             }
         }
+    }
+
+    /// Draw the SVG window-control icon (win_min / win_max / win_restore /
+    /// win_close) into a window-control button rect; falls back to the Marlett
+    /// glyph when the SVG texture is unavailable.
+    fn draw_bv_window_icon(&self, p: &egui::Painter, r: Rect, name: &str) -> bool {
+        if let Some(tex) = self.icon_textures.get(name) {
+            let s = r.height().min(r.width()).min(18.0);
+            let size = vec2(s, s);
+            let img = Rect::from_center_size(r.center(), size);
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            p.image(tex.id(), img, uv, Color32::WHITE);
+            return true;
+        }
+        false
     }
 
     fn save_current_project(&mut self) -> bool {
@@ -6758,6 +6812,10 @@ impl GrainApp {
             "bv_t_rec" => Some("rec"), "bv_mon_fx" | "bv_master_fx" => Some("fx"),
             "bv_mon_list" => Some("list"), "bv_mon_scope" => Some("scope"),
             "bv_marker_next" => Some("clear"),
+            "bv_win_min" => Some("win_min"),
+            "bv_win_max" => Some("win_max"),
+            "bv_win_restore" => Some("win_restore"),
+            "bv_win_close" => Some("win_close"),
             _ => None,
         }
     }
@@ -6821,9 +6879,13 @@ impl GrainApp {
                 p.rect_filled(r, 0.0, bg);
             }
             // Marlett glyphs always white (Windows 10 caption style);
-            // hover shows only in the button background.
+            // hover shows only in the button background. SVG icon wins when
+            // the texture is loaded, Marlett glyph is the honest fallback.
             let icon_col = Color32::WHITE;
-            self.draw_marlett(&p, r, glyph, icon_col);
+            let glyph_name = match glyph { MarlettGlyph::Minimize => "win_min", MarlettGlyph::Maximize => "win_max", MarlettGlyph::Restore => "win_restore", MarlettGlyph::Close => "win_close" };
+            if !self.draw_bv_window_icon(&p, r, glyph_name) {
+                self.draw_marlett(&p, r, glyph, icon_col);
+            }
             if resp.clicked() {
                 match id {
                     "bv_win_close" => { self.pending_close_window = true; self.close_project_open = true; }
@@ -6972,13 +7034,21 @@ impl GrainApp {
                     ui.menu_button("Options", |ui| {
                         let mut loop_on = self.video.loop_playback;
                         if ui.checkbox(&mut loop_on, "Loop playback").clicked() { self.video.loop_playback = loop_on; }
-                        ui.label(RichText::new("UI DPI scale").color(SUB).size(10.0));
-                        for (label, scale) in [("Follow system", 0.0f32), ("100%", 1.0), ("125%", 1.25), ("150%", 1.5), ("200%", 2.0)] {
-                            let active = (self.ui_scale - scale).abs() < 0.01;
-                            if ui.selectable_label(active, label).clicked() {
-                                self.ui_scale = scale;
+                        ui.label(RichText::new("UI size (10% – 250%)").color(SUB).size(10.0));
+                        let mut scale = self.effective_ui_scale();
+                        let pct = (scale * 100.0).round() as i32;
+                        if ui.add(Slider::new(&mut scale, 0.10..=2.50).text(format!("{pct}%")).clamp_to_range(true)).changed() {
+                            self.ui_scale = scale;
+                            self.video.status = format!("UI size: {:.0}%", scale * 100.0);
+                        }
+                        if ui.selectable_label(self.ui_scale <= 0.0, "Follow system DPI").clicked() {
+                            self.ui_scale = 0.0;
+                            self.video.status = "UI size: follow system DPI".into();
+                        }
+                        for (label, v) in [("100%", 1.0f32), ("125%", 1.25), ("150%", 1.5), ("200%", 2.0)] {
+                            if ui.selectable_label((self.ui_scale - v).abs() < 0.01, label).clicked() {
+                                self.ui_scale = v;
                                 self.video.status = format!("UI DPI scale: {label}");
-                                ui.close_menu();
                             }
                         }
                         if ui.button("Project Properties…").clicked() { self.open_project_properties(); ui.close_menu(); }
@@ -7671,13 +7741,11 @@ impl GrainApp {
         self.project_properties_open = true;
     }
 
-    /// UI scale derived from the loaded video's height: 1080p = 1.0,
-    /// 720p ≈ 0.85, 4K ≈ 1.75 (clamped). Multiplied into pixels-per-point,
-    /// so every font size renders at a fractional (decimal) effective size
-    /// whenever the source is not exactly 1080p.
-    fn video_ui_scale(&self) -> f32 {
-        let h = self.video.source_h.max(1) as f32;
-        (h / 1080.0).clamp(0.85, 1.75)
+    /// UI size multiplier relative to system DPI (0.10 ..= 2.50; 0.0 = follow
+    /// system). Independent of video/project resolution — changing the project
+    /// resolution must never resize the UI.
+    fn effective_ui_scale(&self) -> f32 {
+        if self.ui_scale > 0.0 { self.ui_scale } else { 1.0 }
     }
 
     fn render_full_ui(&mut self, ctx: &egui::Context) {
@@ -7852,16 +7920,14 @@ impl eframe::App for GrainApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let update_start = std::time::Instant::now();
         self.ensure_assets(ctx);
-        // Scaling: user DPI choice (or captured system DPI) × video-size
-        // factor (1080p = 1.0), so the whole UI — preview chrome included —
-        // scales with the loaded video's resolution. `system_ppp` is
-        // captured once before we ever override it, so "follow system"
-        // stays absolute and never compounds frame over frame.
+        // UI size is controlled by the user's slider (10%..250% of system DPI)
+        // and is completely independent of the video/project resolution.
+        // `system_ppp` is captured once before we ever override it, so the
+        // multiplier never compounds frame over frame.
         if self.system_ppp <= 0.0 {
             self.system_ppp = ctx.pixels_per_point();
         }
-        let base_ppp = if self.ui_scale > 0.0 { self.ui_scale } else { self.system_ppp };
-        let target_ppp = base_ppp * self.video_ui_scale();
+        let target_ppp = self.system_ppp * self.effective_ui_scale();
         if (ctx.pixels_per_point() - target_ppp).abs() > 0.01 {
             ctx.set_pixels_per_point(target_ppp);
         }
@@ -8450,16 +8516,23 @@ impl GrainApp {
     /// Audio FX rewritten as a standalone `egui` window rather than a cramped
     /// dock strip. The left dock keeps its current size and layout.
     fn render_audio_tab_window(&mut self, ctx: &egui::Context) {
+        let sz = self.audio.audio_fx_rack_size;
         egui::Window::new("Audio FX Rack").id(egui::Id::new("grain_audio_fx_rack"))
             .collapsible(true)
             .resizable(true)
+            .drag_to_scroll(false)
             .scroll([false, true])
-            .default_width(460.0)
-            .default_height(560.0)
-            .min_width(340.0)
-            .min_height(240.0)
-            .max_size(crate::AUDIO_FX_RACK_MAX)
+            .default_size(sz)
+            .min_size(sz)
+            .max_size(sz)
             .show(ctx, |ui| {
+                // Window size is locked in app state (min == max): egui cannot
+                // auto-grow/resize it to content. Only the grip below changes it.
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        audio_fx_resize_grip(ui, &mut self.audio.audio_fx_rack_size, crate::AUDIO_FX_RACK_MAX);
+                    });
+                });
                 // Window-native vertical scroll (builder .scroll): the user
                 // drag size wins; content scrolls instead of auto-resizing
                 // the window to its natural size every frame.
@@ -10997,6 +11070,10 @@ impl GrainApp {
             {
                 self.timeline_ui.snap = !snap;
             }
+            ui.add_space(4.0);
+            // Vegas/BananaV "Quantize to Frames" toggle: when on, user-driven
+            // time changes snap to the project frame grid (see seek_transport).
+            ui.checkbox(&mut self.quantize_to_frames, "Quantize to Frames");
             for (label, action) in [
                 ("✂ Split", 0u8), ("✕ Ripple Del", 1), ("⌫ Lift", 6),
                 ("⧉ Duplicate", 2), ("◆ Marker", 3), ("⧉ Group", 4), ("Ungroup", 5),
@@ -13277,17 +13354,22 @@ impl AudioState {
     fn render_audio_fx_popup(&mut self, ctx: &egui::Context, plugins: &mut PluginChain) {
         if !self.audio_fx_popup_open { return; }
         let mut open = true;
+        let sz = self.audio_fx_popup_size;
         egui::Window::new("Audio FX").id(egui::Id::new("grain_audio_fx_popup"))
             .collapsible(true)
             .resizable(true)
+            .drag_to_scroll(false)
             .scroll([false, true])
             .open(&mut open)
-            .default_width(360.0)
-            .default_height(420.0)
-            .min_width(300.0)
-            .min_height(220.0)
-            .max_size(crate::AUDIO_FX_POPUP_MAX)
+            .default_size(sz)
+            .min_size(sz)
+            .max_size(sz)
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        crate::audio_fx_resize_grip(ui, &mut self.audio_fx_popup_size, crate::AUDIO_FX_POPUP_MAX);
+                    });
+                });
                 ui.label(RichText::new("Audio FX · new window").color(INK).size(13.0));
                 ui.label(RichText::new("Non-destructive DSP + VST2 / VST3 / AU chain").color(SUB).size(10.0));
                 ui.separator();
@@ -16035,15 +16117,41 @@ mod tests {
     }
 
     #[test]
-    fn video_ui_scale_depends_on_source_height() {
+    fn window_control_icons_rasterize_as_svg() {
+        // Windows 10-style caption glyphs as SVG icons (close = X, minimize =
+        // bar, maximize = square, restore = inset square). Stroke-only glyphs
+        // keep transparent interiors, so assert real stroke coverage.
+        for (name, svg) in [
+            ("win_close", include_bytes!("../assets/icons/win_close.svg") as &[u8]),
+            ("win_min", include_bytes!("../assets/icons/win_min.svg") as &[u8]),
+            ("win_max", include_bytes!("../assets/icons/win_max.svg") as &[u8]),
+            ("win_restore", include_bytes!("../assets/icons/win_restore.svg") as &[u8]),
+        ] {
+            let (w, h, data) = super::rasterize_svg_pixels(svg, 96)
+                .unwrap_or_else(|| panic!("{name}.svg must rasterize"));
+            assert_eq!((w, h), (96, 96));
+            assert_eq!(data.len(), 96 * 96 * 4);
+            let opaque = data.chunks_exact(4).filter(|p| p[3] > 200).count();
+            assert!(opaque > 300, "{name}: expected stroke coverage, got {opaque}");
+        }
+        assert!(super::rasterize_svg_pixels(b"<svg", 96).is_none());
+    }
+
+    #[test]
+    fn ui_size_is_independent_of_video_resolution() {
+        // Changing the project/video resolution must never resize the UI:
+        // only the user's explicit slider (10%..250%) controls UI size.
         let mut app = GrainApp::default();
-        assert!((app.video_ui_scale() - 1.0).abs() < 1e-6, "1080p default must be 1.0");
-        app.video.source_h = 720;
-        assert!((app.video_ui_scale() - 0.85).abs() < 1e-6, "720p clamps to 0.85");
-        app.video.source_h = 1440;
-        assert!((app.video_ui_scale() - 1440.0 / 1080.0).abs() < 1e-6);
-        app.video.source_h = 4320;
-        assert!((app.video_ui_scale() - 1.75).abs() < 1e-6, "4K clamps to 1.75");
+        assert!((app.effective_ui_scale() - 1.0).abs() < 1e-6, "default = follow system (100%)");
+        for h in [480, 720, 1080, 1440, 2160, 4320] {
+            app.video.source_h = h;
+            assert!((app.effective_ui_scale() - 1.0).abs() < 1e-6, "resolution changed the UI size at height {h}");
+        }
+        // The full slider range maps directly to the multiplier.
+        for pct in [0.10_f32, 0.5, 1.0, 1.25, 2.0, 2.5] {
+            app.ui_scale = pct;
+            assert_eq!(app.effective_ui_scale(), pct, "slider must control UI size directly");
+        }
     }
 
     #[test]
@@ -16498,6 +16606,9 @@ mod tests {
             ..Default::default()
         };
         let mut popup_rect: Option<Rect> = None;
+        let mut rack_rect: Option<Rect> = None;
+        let locked_popup = app.audio.audio_fx_popup_size;
+        let locked_rack = app.audio.audio_fx_rack_size;
         for _ in 0..4 {
             let _ = ctx.run(raw.clone(), |ctx| {
                 app.audio.render_audio_fx_popup(ctx, &mut app.plugins);
@@ -16513,11 +16624,34 @@ mod tests {
             assert!(r2.size().x <= super::AUDIO_FX_RACK_MAX.x + 0.5, "rack grew wider than max: {:?}", r2.size());
             assert!(r2.size().y <= super::AUDIO_FX_RACK_MAX.y + 0.5, "rack grew taller than max: {:?}", r2.size());
             if let Some(prev) = popup_rect {
-                // Repeated frames must not keep growing the window.
+                // Repeated frames must not keep growing either window.
                 assert!((r.size() - prev.size()).length() < f32::EPSILON, "popup window keeps growing: {prev:?} -> {r:?}");
             }
+            if let Some(prev) = rack_rect {
+                assert!((r2.size() - prev.size()).length() < f32::EPSILON, "rack window keeps growing: {prev:?} -> {r2:?}");
+            }
+            // With the grip untouched, sizes stay locked in app state.
+            assert_eq!(app.audio.audio_fx_popup_size, locked_popup, "popup size changed without a grip drag");
+            assert_eq!(app.audio.audio_fx_rack_size, locked_rack, "rack size changed without a grip drag");
             popup_rect = Some(r);
+            rack_rect = Some(r2);
         }
+    }
+
+    #[test]
+    fn quantize_to_frames_snaps_video_playhead_when_on() {
+        // "Quantize to Frames" toggle: on -> user seeks snap to the fps frame
+        // grid; off -> exact time preserved.
+        let mut app = GrainApp::default();
+        clear_timeline_for_test(&mut app);
+        app.video.seq.push(VideoClip::new("clip".into(), 4.0, None));
+        app.quantize_to_frames = true;
+        app.seek_transport(0.031); // fps 30 -> frame 0.0333
+        let snapped = app.video.playhead;
+        assert!((snapped - (1.0 / 30.0)).abs() < 1e-4, "quantized playhead should snap to frame 1: {snapped}");
+        app.quantize_to_frames = false;
+        app.seek_transport(0.031);
+        assert!((app.video.playhead - 0.031).abs() < 1e-6, "disabled toggle keeps exact time: {}", app.video.playhead);
     }
 
     #[test]
