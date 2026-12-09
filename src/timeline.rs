@@ -12,6 +12,12 @@ use egui::{Color32, Pos2, Rect};
 /// Smallest editable clip length (seconds).
 pub const MIN_CLIP: f32 = 0.05;
 
+/// Breakable timeline zoom bounds (zoom is stored as px-per-second-ish).
+/// The old hard ceiling (8.0..=400.0) silently clamped every zoom operation;
+/// users can now push from 0.5x up to 4000x.
+pub const MIN_ZOOM: f32 = 0.5;
+pub const MAX_ZOOM: f32 = 4000.0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum TrackKind {
     Video,
@@ -40,8 +46,9 @@ impl TrackKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum TimelineTool {
+    #[default]
     Select,
     Razor,
     Slip,
@@ -106,7 +113,13 @@ pub struct TimelineItem {
     pub locked: bool,
     pub generator: bool,
     pub compound: bool,
+    /// Titles are merged into video tracks, but they occupy a thin band at the
+    /// top of the lane so they cannot swallow the clip's trim handles.
+    pub title: bool,
 }
+
+/// Height of that title band in pixels, clamped per lane by the caller.
+pub const TITLE_BAND_PX: f32 = 12.0;
 
 impl TimelineItem {
     pub fn end(&self) -> f32 {
@@ -231,16 +244,15 @@ impl TimelineUi {
         best.max(0.0)
     }
 
-    pub fn zoom_at(&mut self, factor: f32, anchor_time: f32, anchor_px: f32) {
+    /// Zoom around `anchor_time`. Returns the horizontal scroll delta (px)
+    /// the caller must apply so the time under the pointer stays stationary.
+    pub fn zoom_at(&mut self, factor: f32, anchor_time: f32) -> f32 {
         let old = self.zoom;
-        let new = (old * factor).clamp(8.0, 400.0);
-        // Keep the time under the pointer stationary.
-        if (new - old).abs() > 0.01 {
-            self.zoom = new;
-            let shift = (1.0 / old - 1.0 / new) * anchor_time * new;
-            let _ = shift; // scroll handled by the egui ScrollArea next frame
-            let _ = anchor_px;
-        }
+        let new = (old * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (new - old).abs() <= 0.01 { return 0.0; }
+        self.zoom = new;
+        // scroll_offset_new - scroll_offset_old = anchor_time * (old - new)
+        anchor_time * (old - new)
     }
 }
 
@@ -274,10 +286,19 @@ pub fn hit_item(items: &[TimelineItem], p: Pos2, origin: Pos2, zoom: f32, lane_t
         }
     }
     let lane = lane?;
+    let lane_top = origin.y + lane_tops[lane];
+    let lane_h = heights.get(lane).copied().unwrap_or(30.0);
+    let title_h = TITLE_BAND_PX.min(lane_h * 0.45).max(6.0);
     let zoom = zoom.max(1.0);
     // Topmost rendered clip wins; `items` is in painter order.
     for (i, it) in items.iter().enumerate().rev() {
-        if it.locked || it.track != lane { continue; }
+        // Locked clips are still hit-testable: the caller decides whether an
+        // explicit lock blocks editing. Skipping them made locked clips
+        // impossible to select or even show a locked cursor.
+        if it.track != lane { continue; }
+        // A title only owns its thin top band. Underlying video clips keep the
+        // rest of the lane, including both trim handles.
+        if it.title && p.y > lane_top + title_h { continue; }
         let rendered_dur = (it.dur * zoom).max(8.0) / zoom;
         let hit_end = it.start + rendered_dur;
         if t < it.start || t >= hit_end { continue; }
@@ -292,7 +313,7 @@ pub fn hit_item(items: &[TimelineItem], p: Pos2, origin: Pos2, zoom: f32, lane_t
 
 /// Timecode formatting shared by the ruler, playhead and transport.
 pub fn format_tc(seconds: f32, fps: f32) -> String {
-    let fps = fps.max(1.0).round() as u32;
+    let fps = if fps.is_finite() { fps.max(1.0).round() as u32 } else { 30 };
     let total_frames = (seconds.max(0.0) * fps as f32).round() as u64;
     let fr = total_frames % fps as u64;
     let total_sec = total_frames / fps as u64;
@@ -312,6 +333,79 @@ pub fn ripple_shift(items: &mut [TimelineItem], removed: &[TimelineItem]) {
             .filter(|r| r.track == it.track && r.start + r.dur <= it.start + 0.0001)
             .map(|r| r.dur)
             .sum();
-        it.start -= shift;
+        it.start = (it.start - shift).max(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(uid: u64, track: usize, start: f32, dur: f32) -> TimelineItem {
+        TimelineItem {
+            uid, track, start, dur, label: String::new(), kind: TrackKind::Video,
+            selected: false, locked: false, generator: false, compound: false, title: false,
+        }
+    }
+
+    #[test]
+    fn hit_item_prefers_topmost_and_trims_shared_edge() {
+        let items = vec![item(1, 0, 0.0, 2.0), item(2, 0, 2.0, 2.0)];
+        let tops = [0.0];
+        let heights = [40.0];
+        // Exact shared edge belongs to the next clip (half-open spans).
+        let hit = hit_item(&items, Pos2::new(120.0, 10.0), Pos2::new(0.0, 0.0), 60.0, &tops, &heights).unwrap();
+        assert_eq!(items[hit.0].uid, 2);
+    }
+
+    #[test]
+    fn title_band_does_not_block_underlying_clip_trim() {
+        let mut clip = item(1, 0, 0.0, 2.0);
+        let mut title = item(2, 0, 0.0, 2.0);
+        title.title = true;
+        // Painter order: title after clip.
+        let items = vec![clip.clone(), title.clone()];
+        let hit = hit_item(&items, Pos2::new(115.0, 25.0), Pos2::ZERO, 60.0, &[0.0], &[40.0]).unwrap();
+        assert_eq!(items[hit.0].uid, clip.uid, "clip trim edge must win below title band");
+        assert_eq!(hit.1, DragMode::TrimOut);
+
+        clip.title = false;
+        let hit = hit_item(&items, Pos2::new(30.0, 4.0), Pos2::ZERO, 60.0, &[0.0], &[40.0]).unwrap();
+        assert_eq!(items[hit.0].uid, title.uid, "title must still be selectable in its band");
+    }
+
+    #[test]
+    fn locked_clips_are_still_hittable() {
+        let mut it = item(1, 0, 0.0, 2.0);
+        it.locked = true;
+        assert!(hit_item(&[it], Pos2::new(30.0, 10.0), Pos2::ZERO, 60.0, &[0.0], &[40.0]).is_some());
+    }
+
+    #[test]
+    fn zoom_at_returns_anchor_preserving_scroll_delta() {
+        let mut ui = TimelineUi { zoom: 60.0, ..Default::default() };
+        let delta = ui.zoom_at(2.0, 10.0);
+        assert_eq!(ui.zoom, 120.0);
+        assert!((delta - (60.0 - 120.0) * 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn zoom_at_limits_are_breakable() {
+        // The old hard 8..=400 ceiling silently ate zoom requests; users can
+        // now push to the wide breakable bounds instead.
+        let mut ui = TimelineUi { zoom: 60.0, ..Default::default() };
+        ui.zoom_at(1000.0, 0.0);
+        assert_eq!(ui.zoom, MAX_ZOOM);
+        ui.zoom_at(0.00001, 0.0);
+        assert_eq!(ui.zoom, MIN_ZOOM);
+    }
+
+    #[test]
+    fn ripple_shift_never_goes_negative() {
+        let mut items = vec![item(1, 0, 1.0, 1.0)];
+        let removed = vec![item(2, 0, 0.0, 0.5)];
+        ripple_shift(&mut items, &removed);
+        assert_eq!(items[0].start, 0.5);
+        assert!(items.iter().all(|it| it.start >= 0.0));
     }
 }

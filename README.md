@@ -1,3 +1,23 @@
+https://github.com/NatronGitHub/openfx
+
+https://github.com/NatronGitHub/openfx-misc
+
+https://github.com/acasoq-web/BananaV
+
+
+Programs Used:
+
+Claude AI
+
+Z.ai
+
+Grok AI
+
+Gemini AI
+
+OpenCode AI
+
+
 # Grain NLE — audio · video editor (pure Rust + egui 0.29)
 
 A self-contained Rust non-linear editor that combines the Grain audio pitch &
@@ -76,7 +96,7 @@ is built and no Goose binary is required. The default build and
 │ Overlay│      picture-in-picture                     M S      │
 │ A1│∿∿∿ audio waveform ∿∿∿∿∿∿∿∿∿∿∿∿              M S      │     (white playhead +
 │ A2│      ♪ music ∿∿∿∿∿∿                         M S      │      amber keyframes)
-│ Text│ T title  T caption                          M S      │
+│ V1/T│ T·GRAIN DEMO  ────────────  title band      M S      │
 │  ⬌ Split ✕ Delete ◀▶ Group Ungroup +Clip +VideoTrack Zoom │
 └──────────────────────────────────────────────────────────────┘
 ```
@@ -100,13 +120,18 @@ is built and no Goose binary is required. The default build and
   color curves, draggable color wheels, HSL-by-color, mask, and keyframes.
 - **Bottom — timeline** — a Premiere/FilmCraft-style NLE timeline driven by a
   dedicated engine (`src/timeline.rs`). It has V1 plus unlimited V2+ video
-  tracks, Overlay, A1 master waveform, A2+ audio tracks and Text, each with
-  M/S/Lock/Visibility/record-target controls. Tools: **V** Select, **C** Razor,
+  tracks, Overlay and A1 master waveform / A2+ audio tracks, each with
+  M/S/Lock/Visibility/record-target controls. Titles are merged into their
+  video track as a slim top band (labelled `T ·`), so they never swallow a clip's
+  trim handles. Tools: **V** Select, **C** Razor,
   **U** Slide, **Y** Slip, **Z** Zoom, **H** Hand. Clips are selected by click,
   Ctrl/Shift multi-select or marquee; drags snap to clip edges, the playhead,
   zero and whole seconds. Trim handles, Ripple Delete / Lift, Duplicate, Group /
   Ungroup, markers (**M**), snap toggle (**S**), `+`/`−` zoom, **Space** play,
   frame arrows, and **Cmd/Ctrl+G** go-to-timecode are all available.
+  The Inspector's **Duration** field edits the visible clip length
+  (`trim span × source ÷ speed`), not the hidden source duration; the transport
+  and project duration follow timeline edits, including clips shorter than 1 s.
   `Cmd/Ctrl+Shift+G` groups; `Cmd/Ctrl+Shift+Alt+G` ungroups. Media-bin drops land on the
   hovered lane at the hovered time. The ruler, preview and Audio FX waveform
   scrub the same playhead and mirror seeks into the audio engine.
@@ -175,7 +200,8 @@ selection blue `#2f80ed`, amber playhead `#ffb000`, and Vegas-17 clip blocks
   keyframe exists, dragging a slider keys the current spot (auto-key, like the
   HTML).
 - **Multi-lane timeline** — timecode ruler with markers/keyframes, V1/V2+,
-  Overlay, A1/A2+ and Text lanes. Uniform clip blocks show thumbnails/waveforms,
+  Overlay and A1/A2+ tracks, with titles as slim top bands on their video
+  tracks. Uniform clip blocks show thumbnails/waveforms,
   trim handles, compound badges and selection outlines; tool and snap state live
   in `TimelineUi`, while edits resolve by stable UIDs back into `VideoState`.
 
@@ -215,10 +241,12 @@ simulated, plus opt-in "better than ffmpeg" engines:
 
 ### What is now real (this build)
 
-- **Demo project.** A playable 12-second project loads at startup: three BananaV
-  generator clips on V1, a title, and a generated **real stereo PCM score** on
-  A2. Press <kbd>Space</kbd> to hear it; **Project Media → 🎬 Load Demo Project** restores
-  it at any time. The first real import replaces the demo cleanly.
+- **Demo project.** A playable 20-second project loads at startup: one clip for
+  every real Vegas Pro/BananaV media generator on V1, a V2 occlusion clip,
+  resolution-scaled titles, and the bundled **Kevin MacLeod — Overcast** MP3
+  decoded to real stereo PCM on A2. Press <kbd>Space</kbd> to hear it;
+  **Project Media → 🎬 Load Demo Project** restores it at any time. The first
+  real import replaces the demo cleanly.
 - **Media import + drag-and-drop.** Drop a file anywhere on the window, browse in
   the **Project Media** tab, or paste a path and click **Import**. Audio (`.wav`/`.mp3`/…)
   is decoded into the Audio FX rack and A2; video (`.mp4`/`.mov`/`.mkv`/…) is
@@ -332,22 +360,6 @@ vegas-ui-reference/
     ├── bananav_suite.rs # BananaV color suite, generators and interchange exports
     └── elastique_cli.rs # headless multi-voice pitch CLI
 ```
-
-Programs Used:
-
-Claude AI
-
-Z.ai
-
-Grok AI
-
-Gemini AI
-
-OpenCode
-
-
-
-Build:
 
 ## Added
 

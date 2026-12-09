@@ -1,0 +1,9 @@
+[package]
+name = "bv-ofx-sys"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "OpenFX C interface for Rust: handles, plug-in/host structures, suite tables, and generated specification names (tools/ofx_names.py)"
+# Library name stays the default (`bv_ofx_sys`, from the package name) so the
+# other crates in this workspace (`bv-ofx`, test plugs, …) can import it.

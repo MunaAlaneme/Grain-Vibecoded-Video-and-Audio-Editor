@@ -11,13 +11,19 @@ name = "Grain Video Editor"
 identifier = "dev.grain.video-editor"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Lua scripting (optional). Real Lua 5.4 via mlua; not fake.
+mlua = { version = "0.10", optional = true, features = ["lua54", "vendored"] }
 # Pinned to the SAME versions used by the Grain Video Editor project
 # (see Cargo.lock: egui 0.29.1, eframe 0.29). This file drops straight in.
 eframe = { version = "0.29", default-features = true }
-egui = "0.29"
+egui = { version = "0.29", features = ["serde"] }
 # PNG/JPEG decoding: embedded Grain logo + splash background (include_bytes!),
 # plus imported image media (.png/.jpg) and PNG frame export.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif"] }
+# SVG icon rasterization (assets/icons/*.svg -> egui textures at load).
+resvg = "0.45"
 
 # --- Real media / DSP stack (default: pure-Rust, no system libs) ----------
 # rustfft  — FFT phase vocoder / WSOLA pitch & time DSP (audio_dsp.rs)
@@ -26,6 +32,20 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 rustfft = "5"
 libloading = "0.8"
 hound = "3"
+# OpenFX C interface + specification names (crates/ofx-sys, BananaV's
+# bv-ofx-sys), generated from vendor/openfx headers by tools/ofx_names.py
+# (run automatically in build.rs on every build).
+bv-ofx-sys.workspace = true
+# BananaV's full OpenFX host (crates/ofx): real plug-in instances, suites,
+# parameter discovery and rendering. Grain runs every third-party bundle in
+# a `--ofx-render` worker subprocess so a crashing plug-in cannot abort the
+# editor (see src/ofx_host.rs).
+bv-ofx.workspace = true
+bv-core.workspace = true
+# BananaV's own effect/transition kernels (crates/banana) + accel types,
+# run on CPU for clip effects, previews and two-frame transitions.
+bv-banana.workspace = true
+bv-effects.workspace = true
 
 # --- Native audio plugin hosts ---------------------------------------------
 # VST 2.4 host (`vst` crate, host side of vst-rs), VST 3 host (`vst3-host`,
@@ -47,11 +67,18 @@ gstreamer-audio = { version = "0.23", optional = true }
 gstreamer-video = { version = "0.23", optional = true }
 video-rs        = { version = "0.6",  optional = true }
 
+# Optional GPUI frontend scaffold (incremental migration from egui).
+gpui = { version = "0.2", optional = true }
+
 [features]
+# GPUI frontend scaffold (incremental migration). Does not replace egui yet.
+gpui-ui = ["dep:gpui"]
 # Real Goose + Rust DSP kernels. Requires the `goose` compiler
 # (https://github.com/aardappel/goose); set GOOSE_BIN or put `goose` on PATH.
 # Without this feature Grain uses identical pure-Rust fallbacks. No fake Goose.
 goose = []
+# Lua scripting support (real `mlua` Lua 5.4). Off by default; no fake Lua.
+lua = ["dep:mlua"]
 # CPAL is on by default so audio playback works out of the box. Use
 # `--no-default-features` on systems without an audio device/dev package.
 default = ["cpal"]
@@ -70,3 +97,97 @@ video-rs = ["dep:video-rs"]
 opt-level = 3
 lto = true
 codegen-units = 1
+
+[build-dependencies]
+cc = "1"
+
+# --- Workspace: the BananaV crates in `crates/` (see BananaV-main/Cargo.toml).
+# The root package above remains the Grain egui app; every crate under
+# `crates/` is a workspace member and can be built/tested with the workspace.
+[workspace]
+resolver = "3"
+# All crates/ members that resolve together with the Grain app on this
+# platform. Excluded: platform/mf/engine/ui-egui and their dependents
+# (gpu/media/mixer/render) — they pull alsa-sys 0.4 + ffmpeg-sys-next 9 +
+# cpal 0.18, whose `links` conflict with this app's cpal 0.15 / video-rs
+# (ffmpeg-next 6) in a single unified graph. Their sources remain in crates/.
+members = [
+    "crates/ac3", "crates/apple", "crates/banana", "crates/bitstream",
+    "crates/bridge", "crates/color", "crates/core", "crates/cuda",
+    "crates/deflate", "crates/dvd", "crates/effects", "crates/flac",
+    "crates/image", "crates/lut", "crates/mp4", "crates/mpeg2",
+    "crates/ocio", "crates/ofx", "crates/ofx-sys", "crates/ofx-testplug",
+    "crates/png", "crates/prores", "crates/quicktime", "crates/timeline",
+    "crates/track", "crates/vst2", "crates/vst2-sys", "crates/vst2-testplug",
+    "crates/vst3", "crates/vst3-sys", "crates/vst3-testplug", "crates/wav",
+    "crates/wic", "crates/zip",
+]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+bv-core = { path = "crates/core" }
+bv-apple = { path = "crates/apple" }
+bv-cuda = { path = "crates/cuda" }
+bv-bitstream = { path = "crates/bitstream" }
+bv-ac3 = { path = "crates/ac3" }
+bv-deflate = { path = "crates/deflate" }
+bv-zip = { path = "crates/zip" }
+bv-lut = { path = "crates/lut" }
+bv-track = { path = "crates/track" }
+bv-png = { path = "crates/png" }
+bv-image = { path = "crates/image" }
+bv-wav = { path = "crates/wav" }
+bv-flac = { path = "crates/flac" }
+bv-prores = { path = "crates/prores" }
+bv-quicktime = { path = "crates/quicktime" }
+bv-mf = { path = "crates/mf" }
+bv-mp4 = { path = "crates/mp4" }
+bv-mpeg2 = { path = "crates/mpeg2" }
+bv-dvd = { path = "crates/dvd" }
+bv-platform = { path = "crates/platform" }
+bv-vst3-sys = { path = "crates/vst3-sys" }
+bv-vst3 = { path = "crates/vst3" }
+bv-bridge = { path = "crates/bridge" }
+bv-vst2-sys = { path = "crates/vst2-sys" }
+bv-vst2 = { path = "crates/vst2" }
+bv-wic = { path = "crates/wic" }
+bv-color = { path = "crates/color" }
+bv-ocio = { path = "crates/ocio" }
+bv-timeline = { path = "crates/timeline" }
+bv-media = { path = "crates/media" }
+bv-render = { path = "crates/render" }
+bv-gpu = { path = "crates/gpu" }
+bv-mixer = { path = "crates/mixer" }
+bv-engine = { path = "crates/engine" }
+bv-ui-egui = { path = "crates/ui-egui" }
+bv-ofx-sys = { path = "crates/ofx-sys" }
+bv-ofx = { path = "crates/ofx" }
+bv-effects = { path = "crates/effects" }
+bv-banana = { path = "crates/banana" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# egui_dock and egui-winit with BananaV's changes (see vendor/*/BANANAV.md).
+# These are egui 0.36 crates: the patch applies to the crates/ (0.36) tree;
+# the Grain app's egui 0.29 stack is unaffected (version-incompatible patch).
+[patch.crates-io]
+egui_dock = { path = "vendor/egui_dock" }
+egui-winit = { path = "vendor/egui-winit" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bv_no_ffmpeg)"] }
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"

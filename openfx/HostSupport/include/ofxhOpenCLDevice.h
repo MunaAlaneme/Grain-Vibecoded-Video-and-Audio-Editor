@@ -1,0 +1,257 @@
+#ifndef OFXH_OPENCL_DEVICE_H
+#define OFXH_OPENCL_DEVICE_H
+
+// Copyright OpenFX and contributors to the OpenFX project.
+// SPDX-License-Identifier: BSD-3-Clause
+
+/** @file ofxhOpenCLDevice.h
+
+  OpenCL devices and command queues for OpenCL renders (ofxGPURender.h, OFX 1.5: "OpenCL
+  Acceleration of Rendering"): the devices of the OpenCL platforms, a context on one of them, and
+  the in-order command queues that renders borrow from it.
+
+  Part of the optional library openfx::HostSupportOpenCL (CMake option OFX_HOSTSUPPORT_OPENCL);
+  ofxhOpenCLRender.h builds on it. No OpenCL header or library is needed to build it: the OpenCL
+  ICD loader (libOpenCL.so.1, OpenCL.dll; the OpenCL framework on macOS) is loaded at run time,
+  unless the host gives its own loader (Hooks::getProcAddress). No global state: everything hangs
+  off the objects the host creates.
+
+  Typical use:
+
+    OFX::Host::OpenCL::Hooks hooks;                                   // logger, loader (optional)
+    std::unique_ptr<OFX::Host::OpenCL::Device> device = OFX::Host::OpenCL::createDevice(hooks);
+    ...
+    OFX::Host::OpenCL::Queue queue(*device);   // one per render, given back at the end of the scope
+    ... render (ofxhOpenCLRender.h) ...
+
+  The OpenCL program suite (OfxOpenCLProgramSuiteV1, "an optional suite the host can provide for
+  building OpenCL programs for the plug-in", ofxGPURender.h) is Device::compileProgram(): a host
+  that provides it returns true from ImageEffect::Host::supportsOpenCLProgramSuite(), and its
+  compileOpenCLProgram() calls device->compileProgram(OpenCL::currentQueue(), ...)
+  (ofxhOpenCLRender.h).
+*/
+
+#include "ofxCore.h"
+#include "ofxhUtilities.h"
+
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace OFX {
+  namespace Host {
+    namespace OpenCL {
+
+
+      /// Services the host gives the devices; all optional
+      struct Hooks {
+        /// receives the messages, with their level (OFX::Host::LogLevel, ofxhUtilities.h, as the
+        /// OpenGL component's; default: dropped). May be called from the
+        /// plug-in's threads (clipGetImage).
+        std::function<void(LogLevel level, const std::string &message)> log;
+        /// runs call, a call into the OpenCL driver. Drivers may raise floating-point exceptions:
+        /// a host that unmasks them masks them here (default: calls it). It runs with no lock of
+        /// this library held. It should not throw: the destructors (of Device, Queue and the
+        /// images) catch what it throws, and then leak the OpenCL object.
+        std::function<void(const std::function<void()> &call)> driverCall;
+        /// the OpenCL API function name (e.g. "clGetPlatformIDs") from the host's own OpenCL
+        /// library, nullptr if not found (default: from the ICD loader, libOpenCL.so.1 or
+        /// libOpenCL.so; OpenCL.dll, from System32 only, against DLL planting;
+        /// /System/Library/Frameworks/OpenCL.framework). A host that bundles its own OpenCL.dll, or
+        /// relies on one in PATH, gives it here.
+        std::function<void *(const char *name)> getProcAddress;
+        /// Device::compileProgram(): the options of clBuildProgram. "The host can add flags (such
+        /// as -cl-denorms-are-zero) to the build call" (OfxOpenCLProgramSuiteV1, ofxGPURender.h).
+        /// Default: none.
+        std::string buildOptions;
+        /// Device::compileProgram(): a directory where the program binaries are kept between runs,
+        /// as a UTF-8 path (one file per program, NAME.clbin). Default: empty, the binaries are kept
+        /// in memory only, for the lifetime of the Device.
+        /// It must exist and be private to the user, and so must every directory above it: a binary
+        /// may carry native code (CPU devices, e.g. PoCL), so whoever can write there, or can swap a
+        /// directory above it, can run code in the host. Use a per-user cache directory
+        /// (~/Library/Caches/..., ~/.cache/..., %LOCALAPPDATA%\...), never a path in a shared
+        /// directory such as /tmp. On POSIX, a directory that is a symbolic link, isn't owned by the
+        /// effective user, or is writable by its group or others, isn't used (a Warning, then the
+        /// memory cache only); the files are opened without following symbolic links, a file not
+        /// owned by the user is ignored, and new ones are created with mode 0600. These checks
+        /// can't see the directories above it (hence the rule). On Windows nothing is checked: the
+        /// host chooses a private directory.
+        /// The host owns it: nothing here evicts files, and every new source, option set or driver
+        /// adds one. A host's "clear caches" deletes the *.clbin files, and the *.clbin.tmp.PID.N
+        /// files a write interrupted by a crash leaves (no Device needs them: a miss only costs a
+        /// build), and destroys the Devices to drop their memory caches.
+        std::string programCacheDirectory;
+        /// false: createDevice() refuses the devices that aren't GPUs (DeviceInfo::gpu false: CPU,
+        /// accelerator or custom devices, e.g. PoCL's or Intel's CPU runtime): by default it takes
+        /// the first GPU device, and without one there is no device; a device asked for that isn't
+        /// a GPU is an error. For a GUI host's choice of GPU rendering. Default true: headless
+        /// hosts and CI render on CPU devices. listDevices() lists them anyway (gpu false).
+        /// Without a device the host doesn't set kOfxImageEffectPropOpenCLRenderSupported and
+        /// kOfxImageEffectPropOpenCLSupported to "true": a plug-in with a CPU path renders on the
+        /// CPU; one that needs OpenCL (kOfxImageEffectPropCPURenderSupported "false") fails
+        /// kOfxActionDescribe with kOfxStatErrMissingHostFeature
+        /// ("Effects that cannot run without OpenCL support should examine this in
+        /// kOfxActionDescribe action and return a kOfxStatErrMissingHostFeature status flag if it
+        /// is not set to "true"", ofxGPURender.h). createDevice() decides once per call and nothing
+        /// is cached, so a host creates its device once, at startup. (Metal and CUDA devices are
+        /// GPUs: their components have no such option.)
+        bool acceptSoftware = true;
+      };
+
+      /// An OpenCL device of a platform
+      struct DeviceInfo {
+        int platform = -1;  ///< the index of its platform (clGetPlatformIDs)
+        int device = -1;    ///< its index in the platform (clGetDeviceIDs, CL_DEVICE_TYPE_ALL)
+        std::string platformName, platformVersion;      ///< CL_PLATFORM_NAME, CL_PLATFORM_VERSION
+        std::string name, vendor, version, driverVersion; ///< CL_DEVICE_NAME, _VENDOR, _VERSION, CL_DRIVER_VERSION
+        bool gpu = false;            ///< CL_DEVICE_TYPE_GPU
+        bool imageSupport = false;   ///< CL_DEVICE_IMAGE_SUPPORT: OpenCL Images can be used
+        unsigned long long globalMemSize = 0; ///< CL_DEVICE_GLOBAL_MEM_SIZE, bytes
+        unsigned long long maxAllocSize = 0;  ///< CL_DEVICE_MAX_MEM_ALLOC_SIZE, bytes
+      };
+
+      /// The devices of all the platforms, those that aren't GPUs too (DeviceInfo::gpu false),
+      /// whatever hooks.acceptSoftware. Empty if there is no OpenCL (then *error, if not null, says
+      /// why).
+      std::vector<DeviceInfo> listDevices(const Hooks &hooks, std::string *error = nullptr);
+
+      namespace Detail {
+        struct CLFunctions;
+        /// what chooseDevice() chose
+        struct DeviceChoice {
+          std::size_t index;  ///< in the device list; its size if none (then why says why)
+          bool refused;       ///< none because the device(s) asked for aren't GPUs (!acceptSoftware)
+          std::string why;
+        };
+        /// the device of devices (listDevices()) that createDevice(hooks, platform, device) takes,
+        /// with hooks.acceptSoftware acceptSoftware. Public for the tests only.
+        DeviceChoice chooseDevice(const std::vector<DeviceInfo> &devices, int platform, int device,
+                                  bool acceptSoftware);
+      }
+
+      class Queue;
+
+      /// An OpenCL context on one device, and the command queues it lends to renders (Queue).
+      /// Destroy it after every Queue and every image of its renders.
+      class Device {
+      public:
+        ~Device();
+        Device(const Device &) = delete;
+        Device &operator=(const Device &) = delete;
+
+        const DeviceInfo &info() const { return _info; }
+        const Hooks &hooks() const { return _hooks; }
+        /// the cl_context, the cl_device_id
+        void *nativeContext() const { return _context; }
+        void *nativeDevice() const { return _device; }
+        /// the OpenCL functions HostSupport uses
+        const Detail::CLFunctions &cl() const { return *_cl; }
+        /// runs call through Hooks::driverCall
+        void driverCall(const std::function<void()> &call) const;
+        /// sends message to Hooks::log, if any
+        void log(LogLevel level, const std::string &message) const;
+        /// the command queues created so far (in use or idle)
+        int queueCount() const;
+
+        /// OfxOpenCLProgramSuiteV1::compileProgram for a render on queue (a cl_command_queue of
+        /// this device, or nullptr if the caller isn't in an OpenCL render): builds
+        /// pszProgramSource with Hooks::buildOptions for this device, and stores the new
+        /// cl_program, which the plug-in owns (clReleaseProgram), in *(cl_program *)pResult.
+        /// The program binaries are cached, in memory and in Hooks::programCacheDirectory, keyed
+        /// on the source, the build options and the platform, device and driver names and
+        /// versions: "if the source of the program or the OpenCL environment changes, the host
+        /// must recompile so some mechanism such as hashing must be used" (ofxGPURender.h). Files
+        /// the source #includes aren't in the key: a plug-in that changes them changes its source
+        /// too (or doesn't use the suite). A cached binary is built with clCreateProgramWithBinary
+        /// (and the source if that fails); a cache file is checked whole (key, size and checksum of
+        /// the binary) before its binary reaches the driver. The checksum (FNV-1a) guards against
+        /// torn or damaged files, not against someone who can write to the directory: that is why
+        /// it must be private (Hooks::programCacheDirectory).
+        /// Returns kOfxStatOK; kOfxStatFailed if the build fails (its log goes to Hooks::log), or
+        /// if queue is nullptr or of another context (the program is built for "the OpenCL context
+        /// [...] found from the command queue using clGetCommandQueueInfo with CL_QUEUE_CONTEXT");
+        /// but kOfxStatReplyDefault, with no program, if queue is nullptr and fOptional is non-zero
+        /// ("if non-zero, host may skip compiling on this call"). *pResult is NULL unless kOfxStatOK.
+        /// (queue nullptr: no OpenCL render on the calling thread, so no context the plug-in could
+        /// use the program with; the spec defines no return codes for this suite.)
+        OfxStatus compileProgram(void *queue, const char *pszProgramSource, int fOptional, void *pResult);
+
+        /// what compileProgram() did so far (a diagnostic, for tests)
+        struct ProgramCacheStats {
+          int builds = 0;      ///< built from the source
+          int memoryHits = 0;  ///< built from a binary kept in memory
+          int fileHits = 0;    ///< built from a binary of Hooks::programCacheDirectory
+        };
+        ProgramCacheStats programCacheStats() const;
+
+      private:
+        friend class Queue;
+        friend std::unique_ptr<Device> createDevice(const Hooks &, int, int, std::string *);
+        Device(const Hooks &hooks, std::shared_ptr<const Detail::CLFunctions> cl, const DeviceInfo &info,
+               void *device, void *context);
+        void *takeQueue(std::string &error);
+        void giveBack(void *queue);
+        /// releases a queue that failed
+        void discard(void *queue);
+
+        Hooks _hooks;
+        std::shared_ptr<const Detail::CLFunctions> _cl;
+        DeviceInfo _info;
+        void *_device;
+        void *_context;
+        mutable std::mutex _mutex;
+        std::vector<void *> _idle;  ///< idle queues
+        int _queues = 0;            ///< queues created
+        /// compileProgram(): the program binaries by key (the environment, options and source)
+        std::map<std::string, std::vector<unsigned char>> _binaries;
+        ProgramCacheStats _programStats;
+        /// Hooks::programCacheDirectory if it is private to the user, else "" (see there)
+        std::string _cacheDirectory;
+      };
+
+      /// A context on the device device of the platform platform (DeviceInfo::platform and
+      /// DeviceInfo::device), or by default (-1, -1) on the first GPU device, else the first device
+      /// (none if !hooks.acceptSoftware). A device that isn't a GPU is refused unless
+      /// hooks.acceptSoftware. nullptr if none: then *error (if not null) says why, and the message
+      /// went to hooks.log (LogLevel::Info if there is no OpenCL or no device, Warning if the
+      /// devices that aren't GPUs were refused, else Error).
+      std::unique_ptr<Device> createDevice(const Hooks &hooks, int platform = -1, int device = -1,
+                                           std::string *error = nullptr);
+
+      /// A command queue of device for the lifetime of the scope: an idle one, else a new one. It is
+      /// in order and doesn't profile: "Assume an in-order command queue. Do not assume a profiling
+      /// command queue" (ofxGPURender.h). On exit, waits for its commands (clFinish) and gives it
+      /// back; if that fails, the queue is released instead, so that no render gets a broken one.
+      /// OpenCL can't cancel enqueued commands: after an aborted render, which returns from its
+      /// action, the destructor still waits for the kernels the plug-in enqueued.
+      /// Use it on one render at a time.
+      class Queue {
+      public:
+        explicit Queue(Device &device);
+        ~Queue();
+        Queue(const Queue &) = delete;
+        Queue &operator=(const Queue &) = delete;
+
+        /// the cl_command_queue, nullptr if it couldn't be created (then error() says why)
+        void *native() const { return _queue; }
+        const std::string &error() const { return _error; }
+        Device &device() const { return _device; }
+        /// waits for the queue's commands (clFinish); false if that fails
+        bool finish();
+
+      private:
+        Device &_device;
+        std::string _error;  ///< (before _queue: the constructor fills it)
+        void *_queue;
+      };
+
+    } // OpenCL
+  } // Host
+} // OFX
+
+#endif // OFXH_OPENCL_DEVICE_H

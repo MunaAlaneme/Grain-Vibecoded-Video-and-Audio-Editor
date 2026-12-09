@@ -682,6 +682,7 @@ pub fn stretch(chan: &[f32], factor: f32, tech: StretchTech, sr: u32, fft_size: 
 
 pub fn stretch_fft(chan: &[f32], factor: f32, frame_size: usize) -> Vec<f32> {
     let n = frame_size.next_power_of_two().max(256);
+    let factor = factor.max(0.001); // guard degenerate pitch/time ratio
     if (factor - 1.0).abs() < 0.005 || chan.len() < n {
         return chan.to_vec();
     }
@@ -720,9 +721,14 @@ pub fn stretch_fft(chan: &[f32], factor: f32, frame_size: usize) -> Vec<f32> {
             sum_phase[k] += (syn_hop as f32) * true_freq;
 
             let c = Complex::from_polar(mag, sum_phase[k]);
-            buf[k] = c;
-            if k > 0 && k < half {
-                buf[n - k] = c.conj();
+            if k == half {
+                // Nyquist bin must be real for inverse FFT real output.
+                buf[k] = Complex::new(c.re, 0.0);
+            } else {
+                buf[k] = c;
+                if k > 0 && k < half {
+                    buf[n - k] = c.conj();
+                }
             }
         }
 
@@ -867,8 +873,11 @@ pub fn pitch_shift(
     if semitones.abs() < 0.005 {
         return chan.to_vec();
     }
-    let ratio = 2.0_f32.powf(semitones / 12.0);
+    let ratio = 2.0_f32.powf(semitones / 12.0).max(0.001);
     let stretched = stretch(chan, ratio, tech, sr, fft_size);
+    // FFT phase vocoder (`StretchTech::Fft`) is time-stretch + resample-to-length.
+    // Output length is explicitly chan.len(); `resample_to` clamps; no len indexing.
+    if stretched.is_empty() { return Vec::new(); }
     resample_to(&stretched, chan.len())
 }
 
@@ -1746,7 +1755,7 @@ fn studio_fx(
             let mix = st.sf_p4.clamp(0.0, 1.0);
             limit_peak(
                 x.iter()
-                    .map(|&s| s * (1.0 - mix) + (s * amt * 1.5708).sin() * mix)
+                    .map(|&s| s * (1.0 - mix) + (s * amt * std::f32::consts::FRAC_PI_2).sin() * mix)
                     .collect(),
             )
         }
@@ -1828,4 +1837,20 @@ fn limit_peak(mut o: Vec<f32>) -> Vec<f32> {
         }
     }
     o
+}
+
+#[cfg(test)]
+mod fft_pitch_tests {
+    #[test]
+    fn pitch_shift_fft_preserves_len_and_finite() {
+        let sr=44100u32;
+        let n=4096usize;
+        let chan: Vec<f32> = (0..n).map(|i| (i as f32*440.0*std::f32::consts::TAU/sr as f32).sin()*0.5).collect();
+        let out=super::pitch_shift(&chan, 12.0, super::StretchTech::Fft, sr, 2048);
+        assert_eq!(out.len(), n);
+        assert!(out.iter().all(|x| x.is_finite()));
+        let out2=super::pitch_shift(&chan, -12.0, super::StretchTech::Fft, sr, 2048);
+        assert_eq!(out2.len(), n);
+        assert!(out2.iter().all(|x| x.is_finite()));
+    }
 }

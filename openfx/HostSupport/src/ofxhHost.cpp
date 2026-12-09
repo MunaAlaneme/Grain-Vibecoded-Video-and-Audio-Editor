@@ -1,0 +1,178 @@
+// Copyright OpenFX and contributors to the OpenFX project.
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include <limits.h>
+#include <math.h>
+#include <float.h>
+#include <string.h>
+#include <stdlib.h> // malloc, free
+#include <cstddef> // std::max_align_t
+
+// ofx
+#include "ofxCore.h"
+#include "ofxProperty.h"
+#include "ofxMultiThread.h"
+#include "ofxMemory.h"
+#ifdef OFX_SUPPORTS_OPENGLRENDER
+#include "ofxOpenGLRender.h"
+#endif
+
+#include "ofxhHost.h"
+
+typedef OfxPlugin* (*OfxGetPluginType)(int);
+
+namespace OFX {
+  
+  namespace Host {
+
+    ////////////////////////////////////////////////////////////////////////////////
+    /// simple memory suite 
+    namespace Memory {
+      // Each block starts with a 64-byte header (alignof(std::max_align_t) if larger) that holds a
+      // magic number, so that memoryFree() returns kOfxStatErrBadHandle for a pointer memoryAlloc
+      // didn't return ("allocatedData was not a valid pointer returned by OfxMemorySuiteV1::memoryAlloc",
+      // ofxMemory.h) instead of passing it to free(). memoryFree(NULL) is kOfxStatErrBadHandle too.
+      // A non-block pointer is still read (as the property sets' magic); a double free is not
+      // detected. A plug-in that frees this memory with free() passes a pointer that malloc() didn't
+      // return (already undefined behaviour). The header keeps malloc()'s alignment up to 64 bytes:
+      // "Allocated memory will be aligned for any use." (ofxMemory.h)
+      static const size_t kMemoryHeaderSize = alignof(std::max_align_t) > 64 ? alignof(std::max_align_t) : 64;
+      static_assert(kMemoryHeaderSize % alignof(std::max_align_t) == 0,
+                    "the memory suite header must keep the alignment of malloc()");
+      static_assert(kMemoryHeaderSize >= sizeof(unsigned int), "the memory suite header holds the magic number");
+      static const unsigned int kMemoryMagic = 0x0f8e3a17; // a live block
+
+      static OfxStatus memoryAlloc(void */*handle*/, size_t bytes, void **data)
+      {
+        // a NULL allocatedData is a programmer error: kOfxStatErrBadHandle, deliberately, although
+        // memoryAlloc documents only kOfxStatOK and kOfxStatErrMemory (as HostSupport does for the
+        // NULL return pointers of the other suites)
+        if (!data) {
+          return kOfxStatErrBadHandle;
+        }
+        *data = NULL;
+        // "::kOfxStatErrMemory the request could not be met and no memory was allocated"
+        if (bytes > (size_t)-1 - kMemoryHeaderSize) {
+          return kOfxStatErrMemory;
+        }
+        unsigned char *block = (unsigned char *)malloc(kMemoryHeaderSize + bytes);
+        if (!block) {
+          return kOfxStatErrMemory;
+        }
+        memcpy(block, &kMemoryMagic, sizeof(kMemoryMagic));
+        *data = block + kMemoryHeaderSize;
+        return kOfxStatOK;
+      }
+      
+      static OfxStatus memoryFree(void *data)
+      {
+        if (!data) {
+          return kOfxStatErrBadHandle;
+        }
+        unsigned char *block = (unsigned char *)data - kMemoryHeaderSize;
+        unsigned int magic;
+        memcpy(&magic, block, sizeof(magic));
+        if (magic != kMemoryMagic) {
+          return kOfxStatErrBadHandle;
+        }
+        free(block);
+        return kOfxStatOK;
+      }
+      
+      static const struct OfxMemorySuiteV1 gMallocSuite = {
+        memoryAlloc,
+        memoryFree
+      };
+    }
+
+  }
+
+}
+
+namespace OFX {
+  namespace Host {
+    // kOfxHostSupportHostPointer (ofxhHost.h) stores away our private pointer to our host descriptor.
+    // The image effect host properties are all read only ("Write Access: host", propset_ImageEffectHost
+    // in Documentation/sources/Reference/ofxPropertySetsGenerated.rst). The
+    // property suite never lets a plug-in write kOfxHostSupportHostPointer, whatever the
+    // read-only policy: fetchSuite() dereferences it for every plug-in.
+    static const Property::PropSpec hostStuffs[] = {
+      { kOfxPropAPIVersion, Property::eInt, 0, true, "" },
+      { kOfxPropType, Property::eString, 1, true, kOfxTypeImageEffectHost },
+      { kOfxPropName, Property::eString, 1, true, "UNKNOWN" },
+      { kOfxPropLabel, Property::eString, 1, true, "UNKNOWN" },
+      { kOfxPropVersion, Property::eInt, 0, true, "0" },
+      { kOfxPropVersionLabel, Property::eString, 1, true, "" },
+      { kOfxHostSupportHostPointer,    Property::ePointer,    0,    true,    NULL },
+      Property::propSpecEnd
+    };    
+
+    static const void *fetchSuite(OfxPropertySetHandle hostProps, const char *suiteName, int suiteVersion)
+    {
+      // "returns NULL if the API is unknown": a bad host handle (not a property set, checked
+      // with its magic number) or a NULL suite name give NULL, as an unknown suite does
+      Property::Set* properties = Property::propertySetFromHandle(hostProps);
+
+      if (!properties || !suiteName)
+        return 0;
+
+      try {
+        Host* host = (Host*)properties->getPointerProperty(kOfxHostSupportHostPointer);
+
+        if(host)
+          return host->fetchSuite(suiteName,suiteVersion);
+        else
+          return 0;
+      } catch (...) {
+        // e.g. a property set without kOfxHostSupportHostPointer: C++ exceptions must not
+        // propagate into the plug-in
+        return 0;
+      }
+    }
+
+    // Base Host
+    Host::Host() : _properties(hostStuffs) 
+    {
+      _host.host = _properties.getHandle();
+      _host.fetchSuite = OFX::Host::fetchSuite;
+
+      // record the host descriptor in the propert set
+      _properties.setPointerProperty(kOfxHostSupportHostPointer,this);
+    }
+
+    OfxHost *Host::getHandle() {
+      return &_host;
+    }
+
+    OfxStatus Host::message(const char* type,
+                            const char* id,
+                            const char* format,
+                            ...) {
+      try {
+        OfxStatus stat;
+        va_list args;
+        va_start(args,format);
+        stat = vmessage(type,id,format,args);
+        va_end(args);
+        return stat;
+      } catch (...) {
+        return kOfxStatFailed;
+      }
+    }
+
+    const void *Host::fetchSuite(const char *suiteName, int suiteVersion)
+    {
+      if (strcmp(suiteName, kOfxPropertySuite)==0  && suiteVersion == 1) {
+        return Property::GetSuite(suiteVersion);
+      }
+      else if (strcmp(suiteName, kOfxMemorySuite)==0 && suiteVersion == 1) {
+        return (void*)&Memory::gMallocSuite;
+      }  
+    
+      ///printf("fetchSuite failed with host = %p, name = %s, version = %i\n", this, suiteName, suiteVersion);
+      return NULL;
+    }
+
+  } // Host
+
+} // OFX 

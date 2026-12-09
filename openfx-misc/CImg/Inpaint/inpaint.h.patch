@@ -1,0 +1,57 @@
+--- Inpaint/inpaint.h
++++ Inpaint/inpaint-abortable.h
+@@ -111,6 +111,7 @@
+   // Find (dilated by 2) bounding box for the inpainting mask.
+   unsigned int xm0 = _width, ym0 = _height, xm1 = 0, ym1 = 0;
+   bool is_mask_found = false;
++  cimg_pragma_openmp(parallel for collapse(2) cimg_openmp_if(mask.width()>=256 && mask.height()>=16))
+   cimg_forXY(mask,x,y) if (mask(x,y)) {
+     is_mask_found = true;
+     if (x<(int)xm0) xm0 = (unsigned int)x;
+@@ -147,7 +148,10 @@
+   weights.draw_gaussian((float)p1,(float)p1,patch_size/15.0f,&one)/=patch_size2;
+   unsigned int target_index = 0;
+ 
++  _cimg_abort_init_openmp;
++  cimg_abort_init;
+   while (true) {
++    cimg_abort_test;
+ 
+     // Extract mask border points and compute priorities to find target point.
+     unsigned int nb_border_points = 0;
+@@ -424,6 +428,7 @@
+     // Generate blending scales.
+     CImg<T> result = _inpaint_patch_crop(ox,oy,ox + dx - 1,oy + dy - 1,0);
+     for (unsigned int blend_iter = 1; blend_iter<=blend_scales; ++blend_iter) {
++      cimg_abort_test;
+       const unsigned int
+         _blend_width = blend_iter*blend_size/blend_scales,
+         blend_width = _blend_width?_blend_width + 1 - (_blend_width%2):0;
+@@ -462,19 +467,25 @@
+       }
+ 
+       if (is_blend_outer) {
++        cimg_pragma_openmp(parallel for collapse(2) cimg_openmp_if(blended.width()>=256 && blended.height()>=16))
+         cimg_forXY(blended,x,y) if (blend_map(x,y)==blend_iter) {
+           const float cum = cumul(x,y);
+           if (cum>0) cimg_forC(*this,c) result(x,y,c) = (T)(blended(x,y,c)/cum);
+         }
+-      } else { cimg_forXY(blended,x,y) if (mask(x + ox,y + oy) && blend_map(x,y)==blend_iter) {
++      } else {
++        cimg_pragma_openmp(parallel for collapse(2) cimg_openmp_if(blended.width()>=256 && blended.height()>=16))
++        cimg_forXY(blended,x,y) if (mask(x + ox,y + oy) && blend_map(x,y)==blend_iter) {
+           const float cum = cumul(x,y);
+           if (cum>0) cimg_forC(*this,c) result(x,y,c) = (T)(blended(x,y,c)/cum);
+         }
+       }
+     }
+     if (is_blend_outer) draw_image(ox,oy,result);
+-    else cimg_forXY(result,x,y) if (mask(x + ox,y + oy))
++    else {
++      cimg_pragma_openmp(parallel for collapse(2) cimg_openmp_if(result.width()>=256 && result.height()>=16))
++      cimg_forXY(result,x,y) if (mask(x + ox,y + oy))
+            cimg_forC(*this,c) (*this)(x + ox,y + oy,c) = (T)result(x,y,c);
++    }
+   }
+   return *this;
+ }

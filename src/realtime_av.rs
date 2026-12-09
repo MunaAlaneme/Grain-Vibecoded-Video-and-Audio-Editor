@@ -65,7 +65,7 @@ fn write_output<T>(
         out.fill(T::EQUILIBRIUM);
         return;
     }
-    let rate = rate.clamp(0.25, 4.0) as f64;
+    let rate = rate.clamp(0.01, 100.0) as f64;
     let ratio = pcm.sample_rate.max(1) as f64 / dev_sr.max(1) as f64 * rate;
     let pan = pan.clamp(-1.0, 1.0);
     let angle = std::f64::consts::FRAC_PI_4 * (pan + 1.0) as f64;
@@ -330,7 +330,7 @@ impl RealtimeAudioEngine {
     }
 
     pub fn set_rate(&self, rate: f32) {
-        *lock_or_recover(&self.rate) = rate.clamp(0.25, 4.0);
+        *lock_or_recover(&self.rate) = rate.clamp(0.01, 100.0);
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -438,7 +438,7 @@ impl ContinuousVideoStream {
             self.stream_time_sec = target_sec;
         }
 
-        let reader = self.reader.as_mut().unwrap();
+        let reader = self.reader.as_mut().ok_or_else(|| "video stream reader unavailable".to_string())?;
         let step = 1.0 / self.fps;
         let mut buf = vec![0u8; frame_bytes];
 

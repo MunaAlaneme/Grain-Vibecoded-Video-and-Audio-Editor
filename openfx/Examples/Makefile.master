@@ -1,0 +1,230 @@
+# Copyright OpenFX and contributors to the OpenFX project.
+# SPDX-License-Identifier: BSD-3-Clause
+
+OPTFLAG = -O2
+
+ifeq ($(CONFIG), debug)
+  DEBUGFLAG = -g -DDEBUG -Wall -Wextra
+  DEBUGNAME = debug
+endif
+ifeq ($(CONFIG), release)
+  DEBUGFLAG = $(OPTFLAG) -DNDEBUG
+  DEBUGNAME = release
+endif
+ifeq ($(CONFIG), relwithdebinfo)
+  DEBUGFLAG = $(OPTFLAG) -g -DNDEBUG
+  DEBUGNAME = relwithdebinfo
+endif
+
+BITS := 32
+ifeq ($(shell getconf LONG_BIT),64)
+  BITS := 64
+endif
+OS := $(shell uname -s)
+# MinGW-w64 GCC/Clang toolchains: uname -s is MINGW64_NT-*, MINGW32_NT-*, or, with
+# the MSYS2 UCRT64/CLANG64/CLANG32/CLANGARM64 environments, UCRT64_NT-*, CLANG64_NT-*, CLANG32_NT-*, CLANGARM64_NT-*
+MINGW_OS := $(filter MINGW% UCRT64% CLANG64% CLANG32% CLANGARM64%,$(OS))
+DEBUGFLAG ?= -g
+DEBUGNAME ?= debug
+ifeq ($(DEBUGFLAG),-O3)
+  DEBUGNAME = release
+endif
+
+ifneq ($(MINGW_OS),)
+  PLUGINPATH="C:\\Program Files\\Common Files\\OFX\\Plugins"
+endif
+# Linux and FreeBSD: no undefined symbols in the plug-ins (a plug-in takes no symbol from the host);
+# NO_UNDEFINED_FLAG= turns it off, e.g. for clang sanitizer builds. SYSLIBS (the system libraries:
+# -lGL -pthread, plus -ldl on Linux, where dlopen is not in libc before glibc 2.34, e.g. for glad;
+# -lopengl32 on MinGW) come last on the link line, after LDFLAGS_ADD and LDFLAGS_EXTRA, so that
+# with --as-needed they also satisfy the static libraries that consumers link
+NO_UNDEFINED_FLAG ?= -Wl,-z,defs
+SYSLIBS =
+ifeq ($(OS),Linux)
+  PLUGINPATH="/usr/OFX/Plugins"
+endif
+ifeq ($(OS),FreeBSD)
+  PLUGINPATH="/usr/OFX/Plugins"
+endif
+ifeq ($(OS),Darwin)
+  PLUGINPATH="/Library/OFX/Plugins"
+endif
+
+OBJECTPATH = $(OS)-$(BITS)-$(DEBUGNAME)
+
+# the following is inspired by automake's verbosity mechanism. compile with "make V=1" to get verbose output
+V=0
+AM_V_CXX = $(am__v_CXX_$(V))
+am__v_CXX_0 = @echo "  CXX     " $@;
+am__v_CXX_1 = 
+AM_V_CXXLD = $(am__v_CXXLD_$(V))
+am__v_CXXLD_0 = @echo "  CXXLD   " $@;
+am__v_CXXLD_1 = 
+
+$(OBJECTPATH)/%.o : %.cpp
+	mkdir -p $(OBJECTPATH)
+	$(AM_V_CXX)$(CXX) -c $(CXXFLAGS) $< -o $@
+
+# Objective-C++ (e.g. a Metal kernel on macOS), compiled by the C++ compiler with the C++ flags.
+# An object with a .cpp source still uses the rule above, which comes first.
+$(OBJECTPATH)/%.o : %.mm
+	mkdir -p $(OBJECTPATH)
+	$(AM_V_CXX)$(CXX) -x objective-c++ -c $(CXXFLAGS) $< -o $@
+
+.PHONY: all install uninstall
+
+all: $(OBJECTPATH)/$(PLUGINNAME).ofx.bundle
+
+install:
+	(cd $(OBJECTPATH); tar cf - $(PLUGINNAME).ofx.bundle) | (cd "$(PLUGINPATH)"; tar xf -)
+
+uninstall:
+	rm -rf "$(PLUGINPATH)/$(PLUGINNAME).ofx.bundle"
+
+  ifneq ($(MINGW_OS),)
+    LINKFLAGS = -shared -fvisibility=hidden -Xlinker --version-script=$(PATHTOROOT)/include/linuxSymbols
+    SYSLIBS = -lopengl32
+    ARCH = Win32
+    BITSFLAG = -m32
+    ifeq ($(BITS), 64)
+      BITSFLAG = -m64
+      ARCH = Win64
+    endif
+    # native Arm64 (MSYS2 CLANGARM64, llvm-mingw): Win-arm64 (reserved name, searched by HostSupport's
+    # native Arm64 hosts); -m32/-m64 are x86 options. Ask the compiler for its target: MSYS2's own runtime
+    # may be the emulated x86_64 build on Windows on Arm, so uname -m may say x86_64.
+    # the compiler's target; the CLANGARM64 shell name is only used if the compiler doesn't say
+    MINGW_TARGET := $(shell $(CXX) -dumpmachine 2>/dev/null)
+    ifneq ($(findstring arm64ec,$(MINGW_TARGET)),)
+      # llvm-mingw Arm64EC: the normative Win-arm64ec folder
+      BITSFLAG =
+      ARCH = Win-arm64ec
+    else ifneq ($(filter aarch64-% arm64-%,$(MINGW_TARGET))$(if $(MINGW_TARGET),,$(filter CLANGARM64%,$(OS))),)
+      BITSFLAG =
+      ARCH = Win-arm64
+      $(warning Native Arm64 plug-in: installed to Win-arm64, a reserved, not yet normative folder. Current Windows-on-Arm hosts (Resolve, Vegas) are Arm64EC: build for Arm64EC (arm64ec-* target) for them.)
+    endif
+    # mingw64 runtime >=3 or mingw32 runtime>=3.15 is required to get a proper snprintf implementation,
+    # which is triggered by the following CPPFLAGS.
+    # (-U__STRICT_ANSI__ was used for M_PI etc. with old mingw; with -std=c++17/c++20, gcc >= 16 rejects
+    # it: "__STRICT_ANSI__ seems to have been undefined; this is not supported". _USE_MATH_DEFINES gives
+    # the math constants in every dialect.)
+    CPPFLAGS = -D_USE_MATH_DEFINES -D__USE_MINGW_ANSI_STDIO=1
+    LINKFLAGS := $(LINKFLAGS) $(BITSFLAG)
+  endif
+  ifeq ($(OS),Linux)
+    # use $ORIGIN to link to bundled libraries first, see http://itee.uq.edu.au/~daniel/using_origin/
+    LINKFLAGS = -shared -fvisibility=hidden -Xlinker --version-script=$(PATHTOROOT)/include/linuxSymbols $(NO_UNDEFINED_FLAG) -Wl,-rpath,'$$ORIGIN'/../../Libraries
+    SYSLIBS = -lGL -pthread -ldl
+    # bundle folder: Linux-x86, Linux-x86-64, or Linux-$(uname -m) for other architectures
+    # (OFX 1.5 packaging: "hosts should look in the subdir named by Linux-${uname -m}"). The names must
+    # match HostSupport (ofxhPluginCache.cpp) and cmake/OpenFX.cmake.
+    # the spec's name, literally (a 32-bit build on a 64-bit Arm kernel gets Linux-aarch64 too: HostSupport
+    # also searches the compiled architecture's name, e.g. Linux-armv7l)
+    MACHINE := $(shell uname -m)
+    ifneq ($(filter x86_64 i386 i486 i586 i686,$(MACHINE)),)
+      # x86: the userland may be 32-bit on a 64-bit kernel, so use BITS (getconf LONG_BIT)
+      ARCH = Linux-x86
+      BITSFLAG = -m32 -fPIC
+      ifeq ($(BITS), 64)
+        ARCH = Linux-x86-64
+        BITSFLAG = -m64 -fPIC
+      endif
+    else
+      # e.g. aarch64, riscv64: -m32/-m64 are x86 options
+      ARCH = Linux-$(MACHINE)
+      BITSFLAG = -fPIC
+    endif
+    LINKFLAGS := $(LINKFLAGS) $(BITSFLAG)
+  endif
+  ifeq ($(OS),FreeBSD)
+    LINKFLAGS = -L/usr/local/lib -shared -fvisibility=hidden -Xlinker --version-script=$(PATHTOROOT)/include/linuxSymbols $(NO_UNDEFINED_FLAG) -Wl,-rpath,'$$ORIGIN'/../../Libraries
+    SYSLIBS = -lGL -pthread
+    # bundle folder: FreeBSD-x86, FreeBSD-x86-64, or FreeBSD-$(uname -p) for other architectures.
+    # FreeBSD uses MACHINE_ARCH (uname -p: aarch64, armv7, riscv64, powerpc64), not uname -m (the
+    # platform: arm64, arm, riscv, powerpc), matching HostSupport (ofxhPluginCache.cpp) and cmake/OpenFX.cmake.
+    MACHINE := $(shell uname -p)
+    ifneq ($(filter aarch64,$(MACHINE)),)
+      ifeq ($(BITS), 32)
+        MACHINE := armv7
+      endif
+    endif
+    ifneq ($(filter amd64 i386 i486 i586 i686,$(MACHINE)),)
+      # x86: the userland may be 32-bit on a 64-bit kernel, so use BITS (getconf LONG_BIT)
+      ARCH = FreeBSD-x86
+      BITSFLAG = -m32 -fPIC
+      ifeq ($(BITS), 64)
+        ARCH = FreeBSD-x86-64
+        BITSFLAG = -m64 -fPIC
+      endif
+    else
+      # e.g. aarch64, riscv64: -m32/-m64 are x86 options
+      ARCH = FreeBSD-$(MACHINE)
+      BITSFLAG = -fPIC
+    endif
+    LINKFLAGS := $(LINKFLAGS) $(BITSFLAG)
+  endif
+  ifeq ($(OS),Darwin)
+    ifeq ($(BITS), Universal)
+      # Universal x86_64/i386 is useful only on OSX 10.4 (i386/ppc), 10.5 (i386/ppc) and 10.6 (i386/x86_64).
+      # OSX 10.6 (Snow Leopard) through macOS 10.13 (High Sierra), build for x86_64/i386.
+      # macOS 11 (Big Sur) and later, build for arm64/x86_64
+      MACOSXMAJOR=$(shell sw_vers -productVersion | cut -f 1 -d .)
+      MACOSXMINOR=$(shell sw_vers -productVersion | cut -f 2 -d .)
+      ifeq ($(MACOSXMAJOR),10)
+        MACOSX := $(MACOSXMAJOR).$(MACOSXMINOR)
+        MACOSXSDK := $(MACOSXMAJOR).$(MACOSXMINOR)
+        ARCHFLAGS=-arch i386 -arch x86_64
+        ifeq ($(MACOSXMINOR), 4)
+          # OSX 10.4 (Tiger)
+          MACOSXSDK := 10.4u
+          ARCHFLAGS=-arch i386 -arch ppc
+        endif
+        ifeq ($(MACOSXMINOR), 5)
+          # OSX 10.5 (Leopard)
+          ARCHFLAGS=-arch i386 -arch ppc
+        endif
+        SDKROOT = /Developer/SDKs/MacOSX$(MACOSX).sdk
+      else
+        # macOS 11 and later.
+        # The minor version of the Xcode SDK may differ from $(MACOSXMINOR).
+        MACOSX := $(shell xcodebuild -version -sdk macosx ProductVersion)
+        MACOSXSDK := $(MACOSX)
+        ARCHFLAGS=-arch arm64 -arch x86_64
+        SDKROOT = $(shell xcodebuild -version -sdk macosx Path)
+      endif
+    else
+      ARCHFLAGS=
+      MACOSX := $(shell xcodebuild -version -sdk macosx ProductVersion)
+      SDKROOT = $(shell xcodebuild -version -sdk macosx Path)
+    endif
+    CPPFLAGS += -DGL_SILENCE_DEPRECATION
+    # the minimum macOS version: MACOSX_DEPLOYMENT_TARGET if set (environment or make variable, as
+    # CMake's CMAKE_OSX_DEPLOYMENT_TARGET), else 14.0 (VFX Reference Platform CY2027); the legacy
+    # Universal build on Mac OS X 10.x (i386/ppc/x86_64) keeps that system's version
+    MACOSX_DEFAULT_MIN := $(if $(filter 10,$(MACOSXMAJOR)),$(MACOSX),14.0)
+    MACOSX_MIN := $(if $(strip $(MACOSX_DEPLOYMENT_TARGET)),$(strip $(MACOSX_DEPLOYMENT_TARGET)),$(MACOSX_DEFAULT_MIN))
+    BITSFLAG = -isysroot $(SDKROOT) $(ARCHFLAGS) -mmacosx-version-min=$(MACOSX_MIN) -fPIC
+    LINKFLAGS = $(BITSFLAG) -bundle -fvisibility=hidden -exported_symbols_list $(PATHTOROOT)/include/osxSymbols -framework OpenGL -Wl,-rpath,@loader_path/../Frameworks -Wl,-rpath,@loader_path/../Libraries
+    ARCH = MacOS
+  endif
+
+  CXXFLAGS := $(DEBUGFLAG) $(CPPFLAGS) -I$(PATHTOROOT)/../include -I$(PATHTOROOT)/include $(BITSFLAG) -fvisibility=hidden $(CXXFLAGS_ADD) $(CXXFLAGS_EXTRA)
+
+$(OBJECTPATH)/$(PLUGINNAME).ofx: $(addprefix $(OBJECTPATH)/,$(PLUGINOBJECTS))
+	mkdir -p $(OBJECTPATH)/
+	$(AM_V_CXXLD)$(CXX) $^ $(LINKFLAGS) $(LDFLAGS_ADD) $(LDFLAGS_EXTRA) $(SYSLIBS) -o $@
+
+$(OBJECTPATH)/$(PLUGINNAME).ofx.bundle: $(OBJECTPATH)/$(PLUGINNAME).ofx
+	mkdir -p  $@/Contents/$(ARCH)
+	cp  $^  $@/Contents/$(ARCH)
+	cp  Info.plist  $@/Contents/
+	if [ -n "$(RESOURCES)" ]; then mkdir -p $@/Contents/Resources; cp -r $(RESOURCES)  $@/Contents/Resources; fi
+	if [ \( $(DEBUGNAME) = "release" -o $(DEBUGNAME) = "relwithdebinfo" \) -a $(ARCH) = "MacOS" ]; then bash $(PATHTOROOT)/include/osxDeploy.sh $@ $(PLUGINNAME).ofx; fi
+
+clean:
+	rm -rf $(OBJECTPATH)/ $(PATHTOROOT)/Library/$(OBJECTPATH)/ 
+
+release:
+	make DEBUGFLAG=-O3
+

@@ -82,7 +82,7 @@ fn decode_audio_via_ffmpeg(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32), Str
         std::process::id(),
         seq
     ));
-    let out = std::process::Command::new("ffmpeg")
+    let out = std::process::Command::new(tool_path("ffmpeg"))
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(path)
         .args(["-vn", "-ac", "2", "-c:a", "pcm_f32le", "-f", "wav"])
@@ -223,7 +223,7 @@ pub fn probe_video_meta(path: &Path) -> Result<VideoMeta, String> {
     if !path.exists() {
         return Err(format!("File not found: {}", path.display()));
     }
-    let out = std::process::Command::new("ffprobe")
+    let out = std::process::Command::new(tool_path("ffprobe"))
         .args([
             "-v",
             "error",
@@ -279,6 +279,182 @@ pub fn probe_video_meta(path: &Path) -> Result<VideoMeta, String> {
         width,
         height,
     })
+}
+
+/// Locate an external media tool (`ffmpeg`/`ffprobe`/`ffplay`).
+/// GUI apps launched from Finder do NOT inherit the shell PATH, so a bare
+/// `Command::new("ffprobe")` can fail on macOS even when Homebrew installed
+/// it. Search order: per-tool env override (`FFMPEG_BIN`/`FFPROBE_BIN`/
+/// `FFPLAY_BIN`), then PATH, then the usual install dirs.
+pub fn find_tool(name: &str) -> Option<std::path::PathBuf> {
+    let env_key = match name {
+        "ffmpeg" => "FFMPEG_BIN",
+        "ffprobe" => "FFPROBE_BIN",
+        "ffplay" => "FFPLAY_BIN",
+        _ => "",
+    };
+    if !env_key.is_empty() {
+        if let Ok(v) = std::env::var(env_key) {
+            let v = v.trim();
+            if !v.is_empty() {
+                let p = std::path::PathBuf::from(v);
+                let has_sep = p.parent().map(|d| !d.as_os_str().is_empty()).unwrap_or(false);
+                if !has_sep || p.is_file() { return Some(p); }
+                return None; // explicit path that doesn't exist: honestly missing
+            }
+        }
+    }
+    let names: Vec<String> = if cfg!(windows) {
+        vec![name.to_string(), format!("{name}.exe")]
+    } else {
+        vec![name.to_string()]
+    };
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for n in &names {
+                let cand = dir.join(n);
+                if cand.is_file() { return Some(cand); }
+            }
+        }
+    }
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/bin"] {
+        for n in &names {
+            let cand = std::path::Path::new(d).join(n);
+            if cand.is_file() { return Some(cand); }
+        }
+    }
+    None
+}
+
+/// Path to spawn for `name`: the located tool, or the bare name (letting the
+/// OS PATH search try, and spawn fail honestly if truly absent).
+pub fn tool_path(name: &str) -> std::path::PathBuf {
+    find_tool(name).unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+
+/// (ffmpeg, ffprobe, ffplay) availability for status/UI reporting.
+pub fn tools_available() -> (bool, bool, bool) {
+    (find_tool("ffmpeg").is_some(), find_tool("ffprobe").is_some(), find_tool("ffplay").is_some())
+}
+
+/// Full stream/container metadata from `ffprobe -show_format -show_streams`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaInfo {
+    pub duration: f32,
+    pub format_name: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub video_codec: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub audio_codec: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u32>,
+}
+
+/// Parse `ffprobe -of json` output (`-show_format -show_streams`) into a
+/// `MediaInfo`. Pure function (unit-tested against recorded ffprobe JSON).
+pub fn parse_ffprobe_json(text: &str) -> Option<MediaInfo> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let streams = v.get("streams")?.as_array()?;
+    let num = |x: Option<&serde_json::Value>| -> Option<f64> {
+        match x {
+            Some(serde_json::Value::String(s)) => s.trim().parse::<f64>().ok(),
+            Some(serde_json::Value::Number(n)) => n.as_f64(),
+            _ => None,
+        }
+    };
+    let ratio = |s: &str| -> f32 {
+        match s.split_once('/') {
+            Some((a, b)) => {
+                let den: f32 = b.trim().parse().unwrap_or(0.0);
+                if den > 0.0 { a.trim().parse::<f32>().unwrap_or(0.0) / den } else { 0.0 }
+            }
+            None => s.trim().parse().unwrap_or(0.0),
+        }
+    };
+    let mut info = MediaInfo {
+        duration: 0.0, format_name: None, size_bytes: None,
+        video_codec: None, width: 0, height: 0, fps: 0.0,
+        audio_codec: None, sample_rate: None, channels: None,
+    };
+    for st in streams {
+        let ty = st.get("codec_type").and_then(|x| x.as_str()).unwrap_or("");
+        let codec = st.get("codec_name").and_then(|x| x.as_str()).map(|s| s.to_string());
+        match ty {
+            "video" if info.video_codec.is_none() => {
+                info.video_codec = codec;
+                info.width = st.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                info.height = st.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let avg = st.get("avg_frame_rate").and_then(|x| x.as_str()).map(ratio).unwrap_or(0.0);
+                let rfr = st.get("r_frame_rate").and_then(|x| x.as_str()).map(ratio).unwrap_or(0.0);
+                info.fps = if avg > 0.0 { avg } else { rfr };
+            }
+            "audio" if info.audio_codec.is_none() => {
+                info.audio_codec = codec;
+                info.sample_rate = num(st.get("sample_rate")).map(|n| n as u32);
+                info.channels = st.get("channels").and_then(|x| x.as_u64()).map(|n| n as u32);
+            }
+            _ => {}
+        }
+    }
+    if let Some(fmt) = v.get("format") {
+        info.duration = num(fmt.get("duration")).unwrap_or(0.0) as f32;
+        info.format_name = fmt.get("format_name").and_then(|x| x.as_str())
+            .map(|s| s.split(',').next().unwrap_or(s).trim().to_string());
+        info.size_bytes = num(fmt.get("size")).map(|n| n as u64);
+    }
+    if info.duration <= 0.0 {
+        info.duration = streams.iter()
+            .find_map(|st| num(st.get("duration")).filter(|d| *d > 0.0))
+            .unwrap_or(0.0) as f32;
+    }
+    if info.video_codec.is_none() && info.audio_codec.is_none() { return None; }
+    Some(info)
+}
+
+/// Probe full media metadata via `ffprobe` JSON (codecs, dimensions, fps,
+/// audio sample rate/channels, container, duration).
+pub fn probe_media_info(path: &Path) -> Result<MediaInfo, String> {
+    if !path.exists() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+    let bin = find_tool("ffprobe")
+        .ok_or_else(|| "ffprobe unavailable — install FFmpeg (brew install ffmpeg)".to_string())?;
+    let out = std::process::Command::new(&bin)
+        .args(["-v", "error", "-show_format", "-show_streams", "-of", "json"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("ffprobe unavailable: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    parse_ffprobe_json(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "ffprobe returned no usable streams".to_string())
+}
+
+/// Play a media file in `ffplay` (the stock FFmpeg reference player),
+/// detached. Grain's own preview remains the real-time decode path; ffplay
+/// is an external reference player for a clip's source file.
+pub fn play_with_ffplay(path: &Path) -> Result<String, String> {
+    if !path.exists() {
+        return Err(format!("Media file not found: {}", path.display()));
+    }
+    let bin = find_tool("ffplay")
+        .ok_or_else(|| "ffplay unavailable — install FFmpeg (brew install ffmpeg)".to_string())?;
+    std::process::Command::new(&bin)
+        .arg("-hide_banner")
+        .arg("-autoexit")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ffplay failed to start: {e}"))?;
+    Ok(format!("Playing {} in ffplay ({})", path.display(), bin.display()))
 }
 
 // ===========================================================================
@@ -370,27 +546,26 @@ fn decode_audio_stereo_symphonia(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::audio::GenericAudioBufferRef;
 
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) { hint.with_extension(ext); }
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| format!("probe: {e}"))?;
-    let mut format = probed.format;
     let track = format.default_track(TrackType::Audio).ok_or_else(|| "no audio track".to_string())?.clone();
-    let audio_params = track.codec_params.audio().ok_or_else(|| "no audio codec params".to_string())?.clone();
-    let sr = audio_params.sample_rate.unwrap_or(44_100);
-    let ch = audio_params.channels.map(|c| c.count()).unwrap_or(2).max(1);
+    let audio_params = track.codec_params.clone().and_then(|cp| cp.audio().cloned()).ok_or_else(|| "no audio codec params".to_string())?;
+    let params_for_rate = audio_params.clone();
+    let sr = params_for_rate.sample_rate.unwrap_or(44_100);
+    let ch = params_for_rate.channels.map(|c| c.count()).unwrap_or(2).max(1);
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
         .map_err(|e| format!("decoder init: {e}"))?;
     let tid = track.id;
     let mut inter: Vec<f32> = Vec::new();
-    while let Ok(packet) = format.next_packet() {
-        if packet.track_id() != tid { continue; }
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id != tid { continue; }
         match decoder.decode(&packet) {
             Ok(buf) => inter.extend_from_slice(&buf_to_interleaved_f32(&buf, ch)),
             Err(_) => break,
@@ -408,30 +583,12 @@ fn decode_audio_stereo_symphonia(path: &Path) -> Result<(Vec<f32>, Vec<f32>, u32
 
 #[cfg(feature = "symphonia")]
 fn buf_to_interleaved_f32(buf: &symphonia::core::audio::GenericAudioBufferRef, ch: usize) -> Vec<f32> {
-    use symphonia::core::audio::GenericAudioBufferRef::*;
     let frames = buf.frames();
     let mut out = vec![0.0_f32; frames * ch];
-    let planes = buf.planes();
-    // symphonia exposes typed sample planes; convert each sample to f32.
-    fn conv<T: symphonia::core::sample::Sample>(src: &[T], out: &mut [f32], ch: usize) {
-        for (i, s) in src.iter().enumerate() { if i * ch < out.len() { out[i * ch] = s.to_sample::<f32>(); } }
-    }
-    macro_rules! go { ($v:ident, $t:ty) => {{ let p = planes.$v(); for c in 0..ch.min(p.len()) { let chan = p.get(c).map(|x| x.as_slice()).unwrap_or(&[]); for (i, s) in chan.iter().enumerate() { if i * ch + c < out.len() { out[i * ch + c] = (*s).to_sample::<f32>(); } } } }}; }
-    match buf {
-        U8(_) => go!(u8_planes, u8),
-        U16(_) => go!(u16_planes, u16),
-        U24(_) => go!(u24_planes, symphonia::core::sample::U24),
-        U32(_) => go!(u32_planes, u32),
-        S8(_) => go!(s8_planes, i8),
-        S16(_) => go!(s16_planes, i16),
-        S24(_) => go!(s24_planes, symphonia::core::sample::I24),
-        S32(_) => go!(s32_planes, i32),
-        F32(_) => go!(f32_planes, f32),
-        F64(_) => go!(f64_planes, f64),
-    }
-    let _ = conv::<u8>;
+    buf.copy_to_vec_interleaved::<f32>(&mut out);
     out
 }
+
 
 // ===========================================================================
 // lewton decoder for Ogg/Vorbis (opt-in, feature = "lewton")
@@ -550,4 +707,86 @@ pub fn play_stereo(samples: Vec<f32>, sample_rate: u32) -> Result<(), String> {
 /// Stub when cpal is not compiled in — the headless sandbox has no audio device.
 pub fn play_stereo(_samples: Vec<f32>, _sample_rate: u32) -> Result<(), String> {
     Err("cpal not enabled (headless build)".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ffprobe_json_extracts_streams_and_format() {
+        // Recorded-shape ffprobe JSON: NTSC-rate video + stereo AAC + format.
+        let json = r#"{"streams":[
+            {"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"30000/1001","r_frame_rate":"30000/1001"},
+            {"codec_name":"aac","codec_type":"audio","sample_rate":"48000","channels":2}
+        ],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"12.500000","size":"1234567"}}"#;
+        let info = parse_ffprobe_json(json).expect("fixture must parse");
+        assert_eq!(info.video_codec.as_deref(), Some("h264"));
+        assert_eq!((info.width, info.height), (1920, 1080));
+        assert!((info.fps - 29.97).abs() < 0.01, "fps={}", info.fps);
+        assert_eq!(info.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(info.sample_rate, Some(48000));
+        assert_eq!(info.channels, Some(2));
+        assert_eq!(info.format_name.as_deref(), Some("mov"));
+        assert_eq!(info.size_bytes, Some(1_234_567));
+        assert!((info.duration - 12.5).abs() < 0.001, "duration={}", info.duration);
+        // Garbage in -> None out (no panic).
+        assert!(parse_ffprobe_json("not json").is_none());
+        assert!(parse_ffprobe_json(r#"{"streams":[]}"#).is_none());
+    }
+
+    #[test]
+    fn probe_media_info_reads_real_file_via_ffprobe() {
+        // Live integration: generate a 1s mpeg4+aac clip with the real ffmpeg
+        // binary, then read it back through the real ffprobe JSON path.
+        // Skips (passes) on machines without the FFmpeg tools installed.
+        let (Some(ffmpeg), Some(ffprobe)) = (find_tool("ffmpeg"), find_tool("ffprobe")) else {
+            return;
+        };
+        let _ = ffprobe; // presence asserted by find_tool above
+        let dir = std::env::temp_dir().join(format!("grain_ffprobe_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let out_path = dir.join("probe_me.mkv");
+        let status = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=880",
+                "-t", "1", "-c:v", "mpeg4", "-c:a", "aac", "-shortest"])
+            .arg(&out_path)
+            .status()
+            .expect("ffmpeg spawn");
+        assert!(status.success(), "ffmpeg lavfi generation failed");
+        let info = probe_media_info(&out_path).expect("ffprobe JSON probe");
+        assert_eq!(info.video_codec.as_deref(), Some("mpeg4"), "{info:?}");
+        assert_eq!((info.width, info.height), (320, 240));
+        assert!(info.duration > 0.5 && info.duration < 1.6, "duration={}", info.duration);
+        assert!(info.fps > 14.0 && info.fps < 16.0, "fps={}", info.fps);
+        assert_eq!(info.audio_codec.as_deref(), Some("aac"), "{info:?}");
+        assert_eq!(info.sample_rate, Some(44100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffplay_missing_file_errors_honestly() {
+        let err = play_with_ffplay(Path::new("/nonexistent/definitely_missing_grain_test.mp4"))
+            .expect_err("missing file must error before any spawn");
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn find_tool_locates_installed_binaries() {
+        // On machines with FFmpeg installed the locator must find it even
+        // without a shell PATH (Finder-launched GUI). Tolerant when absent:
+        // only assert on whatever it does find.
+        for name in ["ffmpeg", "ffprobe", "ffplay"] {
+            if let Some(p) = find_tool(name) {
+                assert!(p.is_file(), "{} -> {} must exist", name, p.display());
+                assert!(p.ends_with(name), "{} -> {}", name, p.display());
+            }
+        }
+        let (f, p, pl) = tools_available();
+        assert_eq!(f, find_tool("ffmpeg").is_some());
+        assert_eq!(p, find_tool("ffprobe").is_some());
+        assert_eq!(pl, find_tool("ffplay").is_some());
+    }
 }

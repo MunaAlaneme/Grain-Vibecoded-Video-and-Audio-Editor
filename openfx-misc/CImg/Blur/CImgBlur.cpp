@@ -1,0 +1,4537 @@
+/* ***** BEGIN LICENSE BLOCK *****
+ * This file is part of openfx-misc <https://github.com/NatronGitHub/openfx-misc>,
+ * (C) 2018-2021 The Natron Developers
+ * (C) 2013-2018 INRIA
+ *
+ * openfx-misc is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * openfx-misc is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with openfx-misc.  If not, see <http://www.gnu.org/licenses/gpl-2.0.html>
+ * ***** END LICENSE BLOCK ***** */
+
+/*
+ * OFX CImgBlur and CImgLaplacian plugins.
+ */
+
+#include <memory>
+#include <cmath>
+#include <cstring>
+#include <climits>
+#include <cfloat> // DBL_MAX, FLT_EPSILON
+#include <algorithm>
+#include <utility>
+#include <new> // std::bad_alloc
+#include <vector>
+#include <cstddef> // std::ptrdiff_t, std::size_t
+#if defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
+#include <windows.h>
+#endif
+//#include <iostream>
+
+#include "ofxsProcessing.H"
+#include "ofxsMaskMix.h"
+#include "ofxsMacros.h"
+#include "ofxsCoords.h"
+#include "ofxsCopier.h"
+#include "ofxsLut.h"
+#include "ofxsChoiceToEnum.h"
+
+#include "CImgFilter.h"
+
+#if cimg_version < 161
+#error "This plugin requires CImg 1.6.1, please upgrade CImg."
+#endif
+
+using namespace OFX;
+
+OFXS_NAMESPACE_ANONYMOUS_ENTER
+
+#define kPluginName          "BlurCImg"
+#define kPluginGrouping      "Filter"
+#define kPluginDescription \
+    "Blur input stream or compute derivatives.\n" \
+    "The blur filter can be a FIR Gaussian, a quasi-Gaussian, a Gaussian, a box, a triangle or a quadratic filter.\n" \
+    "\n" \
+    "With the default Border Conditions (Black), the Source is taken as black and transparent outside its region of definition, so the blur fades the image edges towards black; Nearest repeats the edge pixels instead.\n" \
+    "\n" \
+    "The default filter (from version 5) is the FIR Gaussian, a FIR (finite impulse response) filter that crops the Gaussian impulse response [1] at 1.5 times the size, as most compositing software do; its size is the full width at half maximum. The Gaussian filter is implemented as an IIR (infinite impulse response) filter [2][3], the default before version 5: when blurring a white dot on black background, it gives a slightly lower peak and very small values very far away from the dot. The quasi-Gaussian filter is also IIR.\n" \
+    "\n" \
+    "A very common process in compositing to expand colors on the edge of a matte is to use the premult-blur-unpremult combination [4][5]. The very small values produced by the IIR Gaussian filter produce undesirable artifacts after unpremult. For this process, the FIR quadratic filter (or the faster triangle or box filters) should be preferred over the IIR Gaussian filter.\n" \
+    "\n" \
+    "References:\n" \
+    "[1] https://en.wikipedia.org/wiki/Gaussian_filter\n" \
+    "[2] I.T. Young, L.J. van Vliet, M. van Ginkel, Recursive Gabor filtering. IEEE Trans. Sig. Proc., vol. 50, pp. 2799-2805, 2002. (this is an improvement over Young-Van Vliet, Sig. Proc. 44, 1995)\n" \
+    "[3] B. Triggs and M. Sdika. Boundary conditions for Young-van Vliet recursive filtering. IEEE Trans. Signal Processing, vol. 54, pp. 2365-2367, 2006.\n" \
+    "[4] F. Brandstätter, Expand Edges or how to get rid of outlines. http://franzbrandstaetter.com/?p=452\n" \
+    "[5] R. Frazer, Colour Smear. http://richardfrazer.com/tools-tutorials/colour-smear-for-nuke/\n" \
+    "\n" \
+    "Uses the 'vanvliet' and 'deriche' functions from the CImg library.\n" \
+    "CImg is a free, open-source library distributed under the CeCILL-C " \
+    "(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+    "It can be used in commercial applications (see http://cimg.eu)."
+
+#define STRINGIZE_CPP_NAME_(token) # token
+#define STRINGIZE_CPP_(token) STRINGIZE_CPP_NAME_(token)
+
+#ifdef DEBUG
+#define kPluginDescriptionDebug " with debug"
+#else
+#define kPluginDescriptionDebug " without debug"
+#endif
+
+#ifdef NDEBUG
+#define kPluginDescriptionNDebug ", without assertions"
+#else
+#define kPluginDescriptionNDebug ", with assertions"
+#endif
+
+#if defined(__OPTIMIZE__)
+#define kPluginDescriptionOptimize ", with optimizations"
+#else
+#define kPluginDescriptionOptimize "" // don't know (maybe not gcc or clang)
+#endif
+
+#if defined(__NO_INLINE__)
+#define kPluginDescriptionInline ", without inlines"
+#else
+#define kPluginDescriptionInline "" // don't know (maybe not gcc or clang)
+#endif
+
+#if cimg_use_openmp!=0
+#define kPluginDescriptionOpenMP ", with OpenMP " STRINGIZE_CPP_(_OPENMP)
+#else
+#define kPluginDescriptionOpenMP ", without OpenMP"
+#endif
+
+#ifdef __clang__
+#define kPluginDescriptionCompiler ", using Clang version " __clang_version__
+#else
+#ifdef __GNUC__
+#define kPluginDescriptionCompiler ", using GNU C++ version " __VERSION__
+#else
+#define kPluginDescriptionCompiler ""
+#endif
+#endif
+
+#define kPluginDescriptionFull kPluginDescription "\n\nThis plugin was compiled " kPluginDescriptionDebug kPluginDescriptionNDebug kPluginDescriptionOptimize kPluginDescriptionInline kPluginDescriptionOpenMP kPluginDescriptionCompiler "."
+
+#define kPluginNameLaplacian          "LaplacianCImg"
+#define kPluginDescriptionLaplacian \
+    "Blur input stream, and subtract the result from the input image. This is not a mathematically correct Laplacian (which would be the sum of second derivatives over X and Y).\n" \
+    "Uses the 'vanvliet' and 'deriche' functions from the CImg library.\n" \
+    "CImg is a free, open-source library distributed under the CeCILL-C " \
+    "(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+    "It can be used in commercial applications (see http://cimg.eu)."
+
+#define kPluginNameSharpen          "SharpenCImg"
+#define kPluginDescriptionSharpen \
+    "Sharpen the input stream by enhancing its Laplacian.\n" \
+    "The effects adds the Laplacian (as computed by the Laplacian plugin) times the 'Amount' parameter to the input stream.\n" \
+    "From version 5, the magnitude of the Laplacian is first reduced by 'Minimum' (smaller values are ignored) and clamped to 'Maximum'.\n" \
+    "Uses the 'vanvliet' and 'deriche' functions from the CImg library.\n" \
+    "CImg is a free, open-source library distributed under the CeCILL-C " \
+    "(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+    "It can be used in commercial applications (see http://cimg.eu)."
+
+#define kPluginNameSoften          "SoftenCImg"
+#define kPluginDescriptionSoften \
+    "Soften the input stream by reducing its Laplacian.\n" \
+    "The effects subtracts the Laplacian (as computed by the Laplacian plugin) times the 'Amount' parameter from the input stream.\n" \
+    "From version 5, the magnitude of the Laplacian is first reduced by 'Minimum' (smaller values are ignored) and clamped to 'Maximum'.\n" \
+    "Uses the 'vanvliet' and 'deriche' functions from the CImg library.\n" \
+    "CImg is a free, open-source library distributed under the CeCILL-C " \
+    "(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+    "It can be used in commercial applications (see http://cimg.eu)."
+
+#define kPluginNameChromaBlur          "ChromaBlurCImg"
+#define kPluginDescriptionChromaBlur \
+    "Blur the chrominance of an input stream. Smoothing is done on the x and y components in the CIE xyY color space. " \
+    "Used to prep strongly compressed and chroma subsampled footage for keying.\n" \
+    "The blur filter can be a quasi-Gaussian, a Gaussian, a box, a triangle or a quadratic filter.\n" \
+    "Uses the 'vanvliet' and 'deriche' functions from the CImg library.\n" \
+    "CImg is a free, open-source library distributed under the CeCILL-C " \
+    "(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+    "It can be used in commercial applications (see http://cimg.eu)."
+
+#define kPluginNameBloom          "BloomCImg"
+#define kPluginDescriptionBloom \
+    "Apply a Bloom filter (Kawase 2004) that sums multiple blur filters of different radii,\n" \
+    "resulting in a larger but sharper glare than a simple blur.\n" \
+    "It is similar to applying 'Count' separate Blur filters to the same input image with sizes 'Size', 'Size'*'Ratio', 'Size'*'Ratio'^2, etc., and averaging the results.\n" \
+    "The blur radii follow a geometric progression (of common ratio 2 in the original implementation, " \
+    "bloomRatio in this implementation), and a total of bloomCount blur kernels are summed up (bloomCount=5 " \
+    "in the original implementation, and the kernels are Gaussian).\n" \
+    "The blur filter can be a quasi-Gaussian, a Gaussian, a box, a triangle or a quadratic filter.\n" \
+    "Ref.: Masaki Kawase, \"Practical Implementation of High Dynamic Range Rendering\", GDC 2004.\n" \
+    "Uses the 'vanvliet' and 'deriche' functions from the CImg library.\n" \
+    "CImg is a free, open-source library distributed under the CeCILL-C " \
+    "(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+    "It can be used in commercial applications (see http://cimg.eu)."
+
+#define kPluginNameErodeBlur          "ErodeBlurCImg"
+// version 4
+#define kPluginDescriptionErodeBlurV4 \
+"Performs an operation that looks like an erosion or a dilation by smoothing the image and then remapping the values of the result.\n" \
+"The image is first smoothed by a triangle filter of width 2*abs(size).\n" \
+"Now suppose the image is a 0-1 step edge (I=0 for x less than 0, I=1 for x greater than 0). The intensities are linearly remapped so that the value at x=size-0.5 is mapped to 0 and the value at x=size+0.5 is mapped to 1.\n" \
+"This process usually works well for mask images (i.e. images which are either 0 or 1), but may give strange results on images with real intensities, where another Erode filter has to be used.\n" \
+"CImg is a free, open-source library distributed under the CeCILL-C " \
+"(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+"It can be used in commercial applications (see http://cimg.eu)."
+// version 5 (#433)
+#define kPluginDescriptionErodeBlur \
+"Erodes (positive Size) or dilates (negative Size) a mask by blurring it, then remapping the blurred values linearly from two thresholds to 0 and 1, and clamping them to [0,1].\n" \
+"The blur is a Gaussian whose full width at half maximum, along each axis, is r+max(r,1) pixels, where r is the size along that axis in pixels (x: the size divided by the pixel aspect ratio), so twice the size from 1 pixel on; outside the image, the nearest pixel is repeated. Above a width of about Quality pixels, the blur is computed on a reduced image (see Quality). When the x and y sizes have different signs, only the larger one is applied. The two thresholds depend on the geometric mean of the x and y sizes, and on Blur: a size below 1 pixel gives a partial erosion or dilation of the edge pixels, and with a Blur of 1 the blurred value of the original edge (0.5) is mapped to 0 (erosion) or 1 (dilation) from a size of 1 pixel on. A size of 0 leaves the image unchanged.\n" \
+"This works best on mask images (with values 0 or 1). On images with intermediate values, ErodeCImg or FilterErodeCImg may be better.\n" \
+"CImg is a free, open-source library distributed under the CeCILL-C " \
+"(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+"It can be used in commercial applications (see http://cimg.eu)."
+
+#define kPluginNameEdgeExtend          "EdgeExtendCImg"
+#define kPluginDescriptionEdgeExtend \
+"Fill a matte (i.e. a non-opaque color image with an alpha channel) by extending the edges of the matte. This effect does nothing on an opaque image.\n" \
+"If the input matte comes from a keyer, the alpha channel of the matte should be first eroded by a small amount to remove pixels containing mixed foreground/background colors. If not, these mixed colors may be extended instead of the pure foreground colors.\n" \
+"The filling process works by iteratively blurring the image, and merging the non-blurred image over the image to get to the next iteration. There are exactly 'Slices' such operations. The blur size at each iteration is linearly increasing.\n" \
+"'Size' is thus the total size of the edge extension, and 'Slices' is an indicator of the precision: the more slices there are, the sharper is the final image near the original edges.\n" \
+"Optionally, the image can be multiplied by the alpha channel on input (premultiplied), and divided by the alpha channel on output (unpremultiplied), so that if RGB contain an image and Alpha contains a mask, the output is an image where the RGB is smeared from the non-zero areas of the mask to the zero areas of the same mask.\n" \
+"To get the classical single unpremult-blur-premult, use 'Slices'=1 and set the size to the size of the blur kernel. However, near the mask borders, a frontier can be seen between the non-blurred area (this inside of the mask) and the blurred area. Using more blur sizes will give a much smoother transition.\n" \
+"The idea for the builtup blurs to expand RGB comes from Frank Rueter's EdgeExtend effect (except the blurs were merged from the smallest to the largest, and here it is done the other way round), with suggestions by Lucas Pfaff.\n" \
+"This is not the built-in EdgeExtend node of other compositing applications, which has different controls.\n" \
+"CImg is a free, open-source library distributed under the CeCILL-C " \
+"(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+"It can be used in commercial applications (see http://cimg.eu)."
+
+#define kPluginNameEdgeDetect          "EdgeDetectCImg"
+#define kPluginDescriptionEdgeDetectIntro \
+"Perform edge detection by computing the image gradient magnitude. Optionally, edge detection can be preceded by blurring, and followed by erosion (or dilation, with a negative Erode Size) and non-maxima suppression. Edges weaker than the Threshold are set to 0; in most cases, EdgeDetect is followed by a Grade node to extract the proper edges and generate a mask from these.\n" \
+"\n"
+#define kPluginDescriptionEdgeDetectMultiChannel \
+"For color or multi-channel images, several edge detection algorithms are proposed to combine the gradients computed in each channel:\n" \
+"- Separate: the gradient magnitude is computed in each channel separately, and the output is a color edge image.\n" \
+"- RMS: the RMS of per-channel gradients magnitudes is computed.\n" \
+"- Max: the maximum per-channel gradient magnitude is computed.\n" \
+"- Tensor: the tensor gradient norm [1].\n"
+#define kPluginDescriptionEdgeDetectEnd \
+"\n" \
+"References:\n" \
+"- [1] Silvano Di Zenzo, A note on the gradient of a multi-image, CVGIP 33, 116-125 (1986). http://people.csail.mit.edu/tieu/notebook/imageproc/dizenzo86.pdf\n" \
+"\n" \
+"CImg is a free, open-source library distributed under the CeCILL-C " \
+"(close to the GNU LGPL) or CeCILL (compatible with the GNU GPL) licenses. " \
+"It can be used in commercial applications (see http://cimg.eu)."
+// version 4
+#define kPluginDescriptionEdgeDetectV4 \
+    kPluginDescriptionEdgeDetectIntro \
+    kPluginDescriptionEdgeDetectMultiChannel \
+    kPluginDescriptionEdgeDetectEnd
+// version 5: the Alpha output and the Sum multi-channel operation (#314)
+#define kPluginDescriptionEdgeDetect \
+    kPluginDescriptionEdgeDetectIntro \
+"By default, one edge matte, computed from the processed channels, is written into alpha, and R, G and B are kept (Output). The edges can also replace the processed channels.\n" \
+"\n" \
+    kPluginDescriptionEdgeDetectMultiChannel \
+"- Sum: the sum, over the channels, of the absolute values of the horizontal and vertical gradients (the default).\n" \
+"With the Alpha output and Separate, the matte is the sum of the per-channel gradient magnitudes.\n" \
+    kPluginDescriptionEdgeDetectEnd
+
+#define kPluginIdentifier    "net.sf.cimg.CImgBlur"
+#define kPluginIdentifierLaplacian    "net.sf.cimg.CImgLaplacian"
+#define kPluginIdentifierSharpen    "net.sf.cimg.CImgSharpen"
+#define kPluginIdentifierSoften    "net.sf.cimg.CImgSoften"
+#define kPluginIdentifierChromaBlur    "net.sf.cimg.CImgChromaBlur"
+#define kPluginIdentifierBloom    "net.sf.cimg.CImgBloom"
+#define kPluginIdentifierErodeBlur    "eu.cimg.ErodeBlur"
+#define kPluginIdentifierEdgeExtend    "eu.cimg.EdgeExtend"
+#define kPluginIdentifierEdgeDetect    "eu.cimg.EdgeDetect"
+
+// History:
+// version 1.0: initial version
+// version 2.0: size now has two dimensions
+// version 3.0: use kNatronOfxParamProcess* parameters
+// version 3.1 (Blur, Laplacian, ChromaBlur, Bloom; kept for backward compatibility): NaN/inf-safe premultiply
+//              (SupportExt #73, #79); Blur, Bloom: not an identity when the Alpha Threshold changes the alpha (#324)
+// version 4.0: blur all channels, including alpha, by default; cropToFormat parameter on Natron
+// version 4.1: NaN/inf-safe premultiply (SupportExt #73, #79), except EdgeExtend (no premult parameter);
+//              Blur, Bloom, ErodeBlur: not an identity when the Alpha Threshold changes the alpha, or when
+//              ErodeBlur remaps or clamps the values (#324); EdgeExtend: not an identity with a small size (#337)
+// version 5.0 (Blur, Laplacian, Sharpen, Soften; version 4 kept): FIR Gaussian filter, the default (#312);
+//              Sharpen, Soften: Minimum and Maximum parameters, defaults 0 and 1 (#313)
+// version 4.1 (EdgeDetect, kept for backward compatibility): also Prewitt filter and Threshold
+//              parameter, default 0 (#314, #406)
+// version 5.0 (EdgeDetect): fix the gradient direction in RMS multichannel mode; NaN/inf-safe premultiply
+//              (SupportExt #73, #79); Prewitt filter and Threshold parameter (#314, #406);
+//              Output parameter: one edge matte in alpha, the default (#314); Sum multichannel
+//              operation, the default (#314); Sobel filter by default; Sobel and Prewitt kernels
+//              not normalized, unless Normalize is checked (#314); no RoD expansion with the Alpha output (#314)
+// version 5.0 (ErodeBlur; version 4 kept): a FIR Gaussian blur of width r+max(r,1) per axis, the nearest pixel
+//              repeated outside the image, other thresholds, no change at size 0 (#433)
+// version 4.1 (ErodeBlur, kept for backward compatibility): also, when the two thresholds are equal (e.g. Size
+//              -0.25 with Blur 3), the values equal to them are kept instead of becoming NaN (#497)
+// all versions not in Natron 2.5 (3.1, 4.1, 5.0): a Filter, Colorspace, Multichannel Operation or Output value
+//              that is not an option (a corrupt project) fails the render with an error (#499)
+// #271, in the current minor versions: a Fringe checkbox on the mask of the plug-ins with a Mask input
+//      (off by default) applies the effect only at the edge of the mask
+// #271, in the current minor versions: an Invert checkbox next to (Un)premult, where there is one
+//      (off by default), divides and re-multiplies by 1 - alpha
+#define kPluginVersionMajorEdgeDetect 5
+#define kPluginVersionMajorErodeBlur 5
+#define kPluginVersionMajorFIR 5 // Blur, Laplacian, Sharpen, Soften
+#define kPluginVersionMinorOld 1 // version 3, kept for backward compatibility
+#define kPluginVersionMinorEdgeExtend 1
+#define kPluginVersionMajor 4 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+#define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
+
+#define kSupportsComponentRemapping 1 // except for ChromaBlur
+#define kSupportsTiles 1
+#define kSupportsMultiResolution 1
+#define kSupportsRenderScale 1
+#define kSupportsMultipleClipPARs false
+#define kSupportsMultipleClipDepths false
+#define kRenderThreadSafety eRenderFullySafe
+#if cimg_use_openmp!=0
+#define kHostFrameThreading false
+#else
+#define kHostFrameThreading true
+#endif
+#define kSupportsRGBA true
+#define kSupportsRGB true
+#define kSupportsXY true // except for ChromaBlue
+#define kSupportsAlpha true // except for ChromaBlue
+
+#define kDefaultUnpremult false // Blur works on premultiplied RGBA by default
+
+#define kParamSharpenSoftenAmount "amount"
+#define kParamSharpenSoftenAmountLabel "Amount"
+#define kParamSharpenAmountHint "Amount of sharpening to apply."
+#define kParamSoftenAmountHint "Amount of softening to apply."
+
+#define kParamSharpenSoftenMinimum "minimum"
+#define kParamSharpenSoftenMinimumLabel "Minimum"
+#define kParamSharpenSoftenMinimumHint "Differences between the image and its blurred version (the Laplacian) whose magnitude is below this value are ignored; the magnitude of the others is reduced by this value before it is multiplied by the Amount."
+#define kParamSharpenSoftenMinimumDefault 0.
+#define kParamSharpenSoftenMaximum "maximum"
+#define kParamSharpenSoftenMaximumLabel "Maximum"
+#define kParamSharpenSoftenMaximumHint "Largest magnitude of the difference (after the Minimum is subtracted) that is multiplied by the Amount: larger differences are clamped to this value."
+#define kParamSharpenSoftenMaximumDefault 1.
+
+#define kParamSize "size"
+#define kParamSizeLabel "Size"
+#define kParamSizeHint "Size (diameter) of the filter kernel, in pixel units (>=0). The standard deviation of the corresponding Gaussian is size/2.4 (size/2.3548 for the FIR Gaussian, whose full width at half maximum is the size). No blur is applied if size < 0.24 (Gaussian and quasi-Gaussian), < 2/3 (FIR Gaussian) or <= 1 (box, triangle and quadratic)."
+#define kParamSizeDefault 0.
+#define kParamSizeDefaultLaplacian 3.
+
+#define kParamErodeSize "size"
+#define kParamErodeSizeLabel "Size"
+#define kParamErodeSizeHintV4 "How much to shrink the black and white mask, in pixels (can be negative to dilate)."
+#define kParamErodeSizeHint "How much to shrink the black and white mask (positive) or to grow it (negative), in pixels, along x and y (x: divided by the pixel aspect ratio). When the two sizes have different signs, only the larger one (in pixels; x if they are equal) is applied, the other one being taken as 0. A size below 1 pixel erodes or dilates the edge pixels partially; even a tiny size blurs the edge pixels slightly. 0, 0 leaves the image unchanged."
+
+#define kParamErodeQuality "quality"
+#define kParamErodeQualityLabel "Quality"
+#define kParamErodeQualityHint "Above a blur width of about Quality pixels (twice the size), the blur is computed on the image reduced by an integer factor, then enlarged: lower values are faster and give a softer, slightly shifted edge. The reduction factor grows by one for every Quality pixels of blur width."
+#define kParamErodeQualityDefault 15
+
+#define kParamErodeBlur "blur"
+#define kParamErodeBlurLabel "Blur"
+#define kParamErodeBlurHintV4 "Soften the borders of the generated mask."
+#define kParamErodeBlurHint "Soften the edge of the generated mask: 0 gives a sharp edge, 1 a soft edge that reaches the original edge (from a size of 1 pixel on), and larger values a softer one. Negative values sharpen the edge, down to a hard step; with a large Size, a negative Blur may then remove an eroded mask entirely."
+
+#define kParamUniform "uniform"
+#define kParamUniformLabel "Uniform"
+#define kParamUniformHint "Apply the same amount of blur on X and Y."
+
+#define kParamOrderX "orderX"
+#define kParamOrderXLabel "X derivation order"
+#define kParamOrderXHint "Derivation order in the X direction. (orderX=0,orderY=0) does smoothing, (orderX=1,orderY=0) computes the X component of the image gradient."
+
+#define kParamOrderY "orderY"
+#define kParamOrderYLabel "Y derivation order"
+#define kParamOrderYHint "Derivation order in the Y direction. (orderX=0,orderY=0) does smoothing, (orderX=0,orderY=1) computes the X component of the image gradient."
+
+#define kParamBloomRatio "bloomRatio"
+#define kParamBloomRatioLabel "Ratio"
+#define kParamBloomRatioHint "Ratio between successive kernel sizes of the bloom filter. A ratio of 1 gives no Bloom effect, just the original blur. A higher ratio gives a blur kernel with a heavier tail. The original implementation uses a value of 2."
+#define kParamBloomRatioDefault 2.
+
+#define kParamBloomCount "bloomCount"
+#define kParamBloomCountLabel "Count"
+#define kParamBloomCountHint "Number of blur kernels of the bloom filter. The original implementation uses a value of 5. Higher values give a wider of heavier tail (the size of the largest blur kernel is 2**bloomCount * size). A count of 1 is just the original blur."
+#define kParamBloomCountDefault 5
+
+#define kParamEdgeExtendPremult "edgeExtendPremult"
+#define kParamEdgeExtendPremultLabel "Premult Source"
+#define kParamEdgeExtendPremultHint "Premultiply the source image by its alpha channel before processing. Do not check if the source matte is already premultiplied"
+
+#define kParamEdgeExtendSize "edgeExtendSize"
+#define kParamEdgeExtendSizeLabel "Size"
+#define kParamEdgeExtendSizeHint "Maximum blur kernel size applied in the ExtendSlices filter. Raise to extend the edges further."
+#define kParamEdgeExtendSizeDefault 10
+
+#define kParamEdgeExtendCount "edgeExtendSlices"
+#define kParamEdgeExtendCountLabel "Slices"
+#define kParamEdgeExtendCountHint "Number of blur kernels applied in the ExtendSlices filter. A count of 1 just merges the source image over the source image blurred by a kernel of size Size."
+#define kParamEdgeExtendCountDefault 5
+
+#define kParamEdgeExtendUnpremult "edgeExtendUnpremult"
+#define kParamEdgeExtendUnpremultLabel "Unpremult Result"
+#define kParamEdgeExtendUnpremultHint "Unpremultiply the result image by its alpha channel after processing."
+
+
+#define kParamBoundary "boundary"
+#define kParamBoundaryLabel "Border Conditions" //"Boundary Conditions"
+#define kParamBoundaryHint "Specifies how pixel values are computed out of the image domain. This mostly affects values at the boundary of the image. If the image represents intensities, Nearest (Neumann) conditions should be used. If the image represents gradients or derivatives, Black (Dirichlet) boundary conditions should be used."
+#define kParamBoundaryOptionDirichlet "Black", "Dirichlet boundary condition: pixel values out of the image domain are zero.", "black"
+#define kParamBoundaryOptionNeumann "Nearest", "Neumann boundary condition: pixel values out of the image domain are those of the closest pixel location in the image domain.", "nearest"
+#define kParamBoundaryOptionPeriodic "Periodic", "Image is considered to be periodic out of the image domain.", "periodic"
+#define kParamBoundaryDefault eBoundaryDirichlet
+#define kParamBoundaryDefaultLaplacian eBoundaryNeumann
+#define kParamBoundaryDefaultBloom eBoundaryNeumann
+#define kParamBoundaryDefaultEdgeExtend eBoundaryNeumann
+
+enum BoundaryEnum
+{
+    eBoundaryDirichlet = 0,
+    eBoundaryNeumann,
+    //eBoundaryPeriodic,
+};
+
+#define kParamColorspace "colorspace"
+#define kParamColorspaceLabel "Colorspace"
+#define kParamColorspaceHint "Formula used to compute chrominance from RGB values."
+#define kParamColorspaceOptionRec709 "Rec. 709", "Use Rec. 709 with D65 illuminant.", "rec709"
+#define kParamColorspaceOptionRec2020 "Rec. 2020", "Use Rec. 2020 with D65 illuminant.", "rec2020"
+#define kParamColorspaceOptionACESAP0 "ACES AP0", "Use ACES AP0 with ACES (approx. D60) illuminant.", "acesap0"
+#define kParamColorspaceOptionACESAP1 "ACES AP1", "Use ACES AP1 with ACES (approx. D60) illuminant.", "acesap1"
+
+enum ColorspaceEnum
+{
+    eColorspaceRec709,
+    eColorspaceRec2020,
+    eColorspaceACESAP0,
+    eColorspaceACESAP1,
+};
+
+#define kParamFilter "filter"
+#define kParamFilterLabel "Filter"
+#define kParamFilterHint "Bluring filter. The quasi-Gaussian filter should be appropriate in most cases. The Gaussian filter is more isotropic (its impulse response has rotational symmetry), but slower."
+#define kParamFilterOptionQuasiGaussian "Quasi-Gaussian", "Quasi-Gaussian filter (0-order recursive Deriche filter, faster) - IIR (infinite support / impulsional response).", "quasigaussian"
+#define kParamFilterOptionGaussian "Gaussian", "Gaussian filter (Van Vliet recursive Gaussian filter, more isotropic, slower) - IIR (infinite support / impulsional response).", "gaussian"
+#define kParamFilterOptionBox "Box", "Box filter - FIR (finite support / impulsional response).", "box"
+#define kParamFilterOptionTriangle "Triangle", "Triangle/tent filter - FIR (finite support / impulsional response).", "triangle"
+#define kParamFilterOptionQuadratic "Quadratic", "Quadratic filter - FIR (finite support / impulsional response).", "quadratic"
+#define kParamFilterOptionGaussianFIR "FIR Gaussian", "Gaussian filter sampled at the pixel centers, whose full width at half maximum is the size, cropped at 1.5*size - FIR (finite support / impulsional response).", "firgaussian"
+#define kParamFilterDefault eFilterGaussian
+#define kParamFilterDefaultFIR eFilterGaussianFIR // Blur, Laplacian, Sharpen, Soften version 5
+#define kParamFilterDefaultBloom eFilterQuasiGaussian
+#define kParamFilterDefaultEdgeExtend eFilterQuasiGaussian
+enum FilterEnum
+{
+    eFilterQuasiGaussian = 0,
+    eFilterGaussian,
+    eFilterBox,
+    eFilterTriangle,
+    eFilterQuadratic,
+    eFilterGaussianFIR, // Blur, Laplacian, Sharpen, Soften version 5 only
+};
+
+// the (quasi-)Gaussian filters, IIR or FIR
+inline bool
+filterIsGaussian(FilterEnum filter)
+{
+    return filter == eFilterQuasiGaussian || filter == eFilterGaussian || filter == eFilterGaussianFIR;
+}
+
+// an upper bound on the FIR Gaussian radius, so that the int arithmetic on it cannot overflow
+constexpr int kFirGaussianMaxRadius = INT_MAX / 4;
+
+// the radius (in pixels) of the FIR Gaussian of the given size: the kernel is cropped at 1.5*size
+inline int
+firGaussianRadius(double size)
+{
+    const double r = 1.5 * size;
+    if ( !(r >= 1.) ) { // also false for NaN
+        return 0;
+    }
+
+    return static_cast<int>( std::floor( (std::min)(r, static_cast<double>(kFirGaussianMaxRadius)) ) );
+}
+
+// the axis along which a separable filter is applied
+enum class Axis
+{
+    eX,
+    eY,
+};
+
+// The half kernel w(0..radius) of the FIR Gaussian: w(i) = 2^(-(2i/size)^2), normalized so that the
+// full kernel w(-radius..radius) sums to 1. Its full width at half maximum is the size.
+inline std::vector<double>
+makeFirKernel(double size,
+              int radius)
+{
+    std::vector<double> kernel(radius + 1);
+    if (radius > 0) {
+        double sum = 0.;
+        for (int i = 0; i <= radius; ++i) {
+            const double u = 2. * i / size;
+            kernel[i] = std::pow(2., -u * u);
+            sum += (i == 0) ? kernel[i] : 2. * kernel[i];
+        }
+        for (double& k : kernel) {
+            k /= sum;
+        }
+    }
+
+    return kernel;
+}
+
+// The lines of an image along an axis: line l, 0 <= l < count(), starts at start(l), and its n() samples
+// are stride() apart (along y, the lines are the columns of each slice and channel). The offsets are
+// std::ptrdiff_t: an image may have more than 2^31 samples, and long is 32-bit on Windows.
+class ImageLines
+{
+public:
+    ImageLines(cimg_library::CImg<cimgpix_t>& img,
+               Axis axis)
+        : _data( img.data() )
+        , _axis(axis)
+        , _w( img.width() )
+        , _h( img.height() )
+        , _dc( static_cast<std::ptrdiff_t>( img.depth() ) * img.spectrum() )
+    {
+    }
+
+    std::ptrdiff_t n() const { return (_axis == Axis::eX) ? _w : _h; }
+
+    std::ptrdiff_t stride() const { return (_axis == Axis::eX) ? 1 : _w; }
+
+    std::ptrdiff_t count() const { return ( (_axis == Axis::eX) ? _h : _w ) * _dc; }
+
+    cimgpix_t* start(std::ptrdiff_t l) const
+    {
+        return (_axis == Axis::eX) ? _data + l * _w : _data + (l % _w) + (l / _w) * _w * _h;
+    }
+
+private:
+    cimgpix_t* _data;
+    Axis _axis;
+    std::ptrdiff_t _w;
+    std::ptrdiff_t _h;
+    std::ptrdiff_t _dc; // depth * spectrum
+};
+
+// Convolve the n samples c[0..n-1] (readable from c[-radius] to c[n-1+radius]) with the symmetric
+// kernel, and write the result to p[0], p[stride], ...
+inline void
+filterLine(const double* c,
+           std::ptrdiff_t n,
+           const std::vector<double>& kernel,
+           cimgpix_t* p,
+           std::ptrdiff_t stride)
+{
+    const int radius = static_cast<int>(kernel.size()) - 1;
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        double v = kernel[0] * c[i];
+        for (int k = 1; k <= radius; ++k) {
+            v += kernel[k] * (c[i - k] + c[i + k]);
+        }
+        p[i * stride] = static_cast<cimgpix_t>(v);
+    }
+}
+
+// The centered finite difference of order 1 or 2 of the n samples c[0..n-1] (readable from c[-1] to
+// c[n]), written to p[0], p[stride], ...
+inline void
+differentiateLine(const double* c,
+                  std::ptrdiff_t n,
+                  int order,
+                  cimgpix_t* p,
+                  std::ptrdiff_t stride)
+{
+    for (std::ptrdiff_t i = 0; i < n; ++i) {
+        const double v = (order == 1) ? (c[i + 1] - c[i - 1]) / 2. : c[i + 1] - 2. * c[i] + c[i - 1];
+        p[i * stride] = static_cast<cimgpix_t>(v);
+    }
+}
+
+// FIR Gaussian filter along one axis (see makeFirKernel), followed by `order` (0, 1 or 2) centered
+// finite differences. Out of the image, the values are 0 (Dirichlet) or the nearest pixel (Neumann).
+// The lines are processed in parallel (OpenMP, if enabled), by blocks: aborted() is called by the calling
+// thread between two blocks, and the function returns false if it returned true (the image is then
+// partly filtered).
+template <typename Aborted>
+bool
+firGaussian(cimg_library::CImg<cimgpix_t>& img,
+            double size,
+            int order,
+            Axis axis,
+            bool neumann,
+            Aborted aborted)
+{
+    const int radius = firGaussianRadius(size);
+    if ( (radius == 0 && order == 0) || img.is_empty() ) {
+        return true;
+    }
+    const std::vector<double> kernel = makeFirKernel(size, radius);
+    const ImageLines imageLines(img, axis);
+    const std::ptrdiff_t n = imageLines.n();
+    const std::ptrdiff_t stride = imageLines.stride();
+    const std::ptrdiff_t nLines = imageLines.count();
+    const std::ptrdiff_t pad = (std::max)(radius, 1); // the derivatives need one sample on each side
+    const std::ptrdiff_t block = 256; // lines between two calls to aborted()
+#if defined(_OPENMP) && defined(cimg_use_openmp)
+    const int nThreads = (std::max)(1, omp_get_max_threads());
+#else
+    const int nThreads = 1;
+#endif
+    // one line per thread, with `pad` samples on each side for the boundary values, allocated here:
+    // an exception must not leave the parallel region
+    std::vector<std::vector<double> > lines;
+    try {
+        lines.assign( nThreads, std::vector<double>(n + 2 * pad) );
+    } catch (const std::bad_alloc&) {
+        throw OFX::Exception::Suite(kOfxStatErrMemory);
+    }
+    for (std::ptrdiff_t l0 = 0; l0 < nLines; l0 += block) {
+        if ( aborted() ) {
+            return false;
+        }
+        const std::ptrdiff_t l1 = (std::min)(l0 + block, nLines);
+        cimg_pragma_openmp(parallel num_threads(nThreads))
+        {
+#if defined(_OPENMP) && defined(cimg_use_openmp)
+            std::vector<double>& line = lines[omp_get_thread_num()];
+#else
+            std::vector<double>& line = lines[0];
+#endif
+            cimg_pragma_openmp(for)
+            for (std::ptrdiff_t l = l0; l < l1; ++l) {
+                cimgpix_t* const p = imageLines.start(l);
+                auto load = [&]() {
+                    for (std::ptrdiff_t i = 0; i < n; ++i) {
+                        line[pad + i] = p[i * stride];
+                    }
+                    const double left = neumann ? line[pad] : 0.;
+                    const double right = neumann ? line[pad + n - 1] : 0.;
+                    for (std::ptrdiff_t i = 0; i < pad; ++i) {
+                        line[i] = left;
+                        line[pad + n + i] = right;
+                    }
+                };
+                const double* const c = line.data() + pad;
+                load();
+                if (radius > 0) {
+                    filterLine(c, n, kernel, p, stride);
+                }
+                if (order > 0) {
+                    if (radius > 0) {
+                        load();
+                    }
+                    differentiateLine(c, n, order, p, stride);
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+// The value Sharpen and Soften (version 5) multiply by the Amount: the difference d between the image
+// and its blurred version, with its magnitude reduced by the minimum and clamped to the maximum.
+inline double
+sharpenSoftenDelta(double d,
+                   double minimum,
+                   double maximum)
+{
+    const double m = (std::min)( (std::max)(std::abs(d) - minimum, 0.), maximum );
+
+    return (d < 0.) ? -m : m;
+}
+
+#define kParamEdgeDetectFilter "filter"
+#define kParamEdgeDetectFilterLabel "Filter"
+#define kParamEdgeDetectFilterHintV4 "Edge detection filter. If the blur size is not zero, it is used as the kernel size for quasi-Gaussian, Gaussian, box, triangle and quadratic filters. For the simple, rotation-invariant, Sobel and Prewitt filters, the image is pre-blurred with a Gaussian filter."
+#define kParamEdgeDetectFilterHint kParamEdgeDetectFilterHintV4 " " \
+    "The Sobel and Prewitt kernels are not normalized unless Normalize is checked: on a ramp of slope 1, their gradient is 8 (Sobel) or 6 (Prewitt), instead of 1 for the other filters."
+#define kParamEdgeDetectFilterOptionSimple "Simple", "Gradient is estimated by centered finite differences.", "simple"
+#define kParamEdgeDetectFilterOptionSobel "Sobel", "Compute gradient using the Sobel 3x3 filter.", "sobel"
+#define kParamEdgeDetectFilterOptionRotationInvariant "Rotation Invariant", "Compute gradient using a 3x3 rotation-invariant filter.", "rotinvariant"
+#define kParamEdgeDetectFilterOptionQuasiGaussian "Quasi-Gaussian", "Quasi-Gaussian filter (0-order recursive Deriche filter, faster) - IIR (infinite support / impulsional response).", "quasigaussian"
+#define kParamEdgeDetectFilterOptionGaussian "Gaussian", "Gaussian filter (Van Vliet recursive Gaussian filter, more isotropic, slower) - IIR (infinite support / impulsional response).", "gaussian"
+#define kParamEdgeDetectFilterOptionBox "Box", "Box filter - FIR (finite support / impulsional response).", "box"
+#define kParamEdgeDetectFilterOptionTriangle "Triangle", "Triangle/tent filter - FIR (finite support / impulsional response).", "triangle"
+#define kParamEdgeDetectFilterOptionQuadratic "Quadratic", "Quadratic filter - FIR (finite support / impulsional response).", "quadratic"
+#define kParamEdgeDetectFilterOptionPrewitt "Prewitt", "Compute gradient using the Prewitt 3x3 filter.", "prewitt"
+#define kParamEdgeDetectFilterDefault eEdgeDetectFilterSobel
+#define kParamEdgeDetectFilterDefaultV4 eEdgeDetectFilterGaussian
+enum EdgeDetectFilterEnum
+{
+    eEdgeDetectFilterSimple = 0,
+    eEdgeDetectFilterSobel,
+    eEdgeDetectFilterRotationInvariant,
+    eEdgeDetectFilterQuasiGaussian,
+    eEdgeDetectFilterGaussian,
+    eEdgeDetectFilterBox,
+    eEdgeDetectFilterTriangle,
+    eEdgeDetectFilterQuadratic,
+    eEdgeDetectFilterPrewitt, // last: added in 5.0 (issue #314)
+};
+
+#define kParamEdgeDetectNormalize "normalize"
+#define kParamEdgeDetectNormalizeLabel "Normalize"
+#define kParamEdgeDetectNormalizeHint "Divide the Sobel and Prewitt kernels by the sum of the absolute values of their weights (8 and 6), so that a ramp of slope 1 gives 1, as with the other filters. Off by default. Only for the Sobel and Prewitt filters."
+
+#define kParamEdgeDetectMultiChannel "multiChannel"
+#define kParamEdgeDetectMultiChannelLabel "Multi-Channel"
+#define kParamEdgeDetectMultiChannelHintV4 "Operation used to combine multi-channel (e.g. color) gradients into an edge detector. This parameter has no effect if a single channel (e.g. alpha) is processed."
+#define kParamEdgeDetectMultiChannelHint "Operation used to combine multi-channel (e.g. color) gradients into an edge detector. If a single channel (e.g. alpha) is processed, Sum gives the sum of the absolute values of its horizontal and vertical gradients, and the other operations its gradient magnitude."
+#define kParamEdgeDetectMultiChannelOptionSeparateV4 "Separate", "The gradient magnitude is computed in each channel separately, and the output is a color edge image.", "separate"
+#define kParamEdgeDetectMultiChannelOptionSeparate "Separate", "The gradient magnitude is computed in each channel separately, and the output is a color edge image. With the Alpha output, the matte is the sum of the per-channel gradient magnitudes.", "separate"
+#define kParamEdgeDetectMultiChannelOptionRMS "RMS", "The RMS of per-channel gradients magnitudes is computed.", "rms"
+#define kParamEdgeDetectMultiChannelOptionMax "Max", "The maximum per-channel gradient magnitude is computed.", "max"
+#define kParamEdgeDetectMultiChannelOptionTensor "Tensor", "The tensor gradient norm is computed. See Silvano Di Zenzo, A note on the gradient of a multi-image, CVGIP 33, 116-125 (1986).", "tensor"
+#define kParamEdgeDetectMultiChannelOptionSum "Sum", "The sum, over the channels, of the absolute values of the horizontal and vertical gradients is computed.", "sum"
+enum EdgeDetectMultiChannelEnum
+{
+    eEdgeDetectMultiChannelSeparate = 0,
+    eEdgeDetectMultiChannelRMS,
+    eEdgeDetectMultiChannelMax,
+    eEdgeDetectMultiChannelTensor,
+    eEdgeDetectMultiChannelSum, // last: added in 5.0 (issue #314)
+};
+#define kParamEdgeDetectMultiChannelDefault eEdgeDetectMultiChannelSum
+#define kParamEdgeDetectMultiChannelDefaultV4 eEdgeDetectMultiChannelTensor
+
+#define kParamEdgeDetectNMS "nms"
+#define kParamEdgeDetectNMSLabel "Non-Maxima Suppression"
+#define kParamEdgeDetectNMSHint "Perform non-maxima suppression (after edge detection and erosion): only values that are maximal in the direction orthogonal to the contour are kept. For multi-channel images, the contour direction estimation depends on the multi-channel operation."
+
+#define kParamEdgeDetectThreshold "threshold"
+#define kParamEdgeDetectThresholdLabel "Threshold"
+#define kParamEdgeDetectThresholdHintV4 "Edge magnitudes below this value are set to 0 (after the erosion and the non-maxima suppression). With 0, no edge is removed. " \
+    kParamEdgeDetectThresholdHintScale
+#define kParamEdgeDetectThresholdHint "Edge values below this value are set to 0 (after the erosion and the non-maxima suppression). With 0, no edge is removed. " \
+    kParamEdgeDetectThresholdHintScale
+#define kParamEdgeDetectThresholdHintScale \
+    "The threshold applies to the gradient computed at the render scale, which is not rescaled: at a proxy scale, the gradients are different, so different edges may be kept."
+
+#define kParamEdgeDetectOutput "output"
+#define kParamEdgeDetectOutputLabel "Output"
+#define kParamEdgeDetectOutputHint "Where the edges are written."
+#define kParamEdgeDetectOutputOptionProcessed "Processed Channels", "The edges replace the processed channels (see Multi-Channel).", "processed"
+#define kParamEdgeDetectOutputOptionAlpha "Alpha", "One edge matte, computed from the processed channels (see Multi-Channel), is written into alpha, and R, G and B are kept. An RGB input gets an alpha channel, if the host allows it.", "alpha"
+enum EdgeDetectOutputEnum
+{
+    eEdgeDetectOutputProcessed = 0,
+    eEdgeDetectOutputAlpha,
+};
+#define kParamEdgeDetectOutputDefault eEdgeDetectOutputAlpha // version 5 only
+
+#define kParamEdgeDetectErode "erodeSize"
+#define kParamEdgeDetectErodeLabel "Erode Size"
+#define kParamEdgeDetectErodeHint "Size of the erosion performed after edge detection. A negative value performs a dilation."
+
+#define kParamEdgeDetectBlur "blurSize"
+#define kParamEdgeDetectBlurLabel "Blur Size"
+#define kParamEdgeDetectBlurHint "Size of the blur kernel applied before edge detection."
+
+#define kParamExpandRoD "expandRoD"
+#define kParamExpandRoDLabel "Expand RoD"
+#define kParamExpandRoDHint "Expand the source region of definition by 1.5*size (3.6*sigma)."
+
+#define kParamCropToFormat "cropToFormat"
+#define kParamCropToFormatLabel "Crop To Format"
+#define kParamCropToFormatHint "If the source is inside the format and the effect extends it outside of the format, crop it to avoid unnecessary calculations. To avoid unwanted crops, only the borders that were inside of the format in the source clip will be cropped."
+
+#define kParamAlphaThreshold "alphaThreshold"
+#define kParamAlphaThresholdLabel "Alpha Threshold"
+#define kParamAlphaThresholdHint "If this value is non-zero, any alpha value below this is set to zero. This is only useful for IIR filters (Gaussian and Quasi-Gaussian), which may produce alpha values very close to zero due to arithmetic precision. Remind that, in theory, a black image with a single white pixel should produce non-zero values everywhere, but a few VFX tricks rely on the fact that alpha should be zero far from the alpha edges (e.g. the premult-blur-unpremult trick to fill holes)). A threshold value of 0.003 is reasonable, and values between 0.001 and 0.01 are usually enough to remove these artifacts."
+
+typedef cimgpix_t T;
+using namespace cimg_library;
+
+#if cimg_version < 160
+#define cimgblur_internal_vanvliet
+#endif
+
+#if cimg_version < 200
+// cimg pre-2.0.0's box filter broke TestPIK (check the output of the PIKColor, it should be almost solid green)
+// the reason is:
+// - sum in _cimg_blur_box_apply should be double, not Tfloat
+// other possible issues (which do not affect BlurCImg, since T=float in our case):
+// - win shound be CImg<T> not CImg<Tfloat>
+// - next and prev should be T not Tfloat
+// this was fixed in https://github.com/dtschump/CImg/commit/2067bd0765d23afc4c41b706bc57d094a2dce51d
+#define cimgblur_internal_boxfilter
+#endif
+
+// Exponentiation by squaring
+// works with positive or negative integer exponents
+template<typename T>
+T
+ipow(T base,
+     int exp)
+{
+    T result = T(1);
+
+    if (exp >= 0) {
+        while (exp) {
+            if (exp & 1) {
+                result *= base;
+            }
+            exp >>= 1;
+            base *= base;
+        }
+    } else {
+        exp = -exp;
+        while (exp) {
+            if (exp & 1) {
+                result /= base;
+            }
+            exp >>= 1;
+            base *= base;
+        }
+    }
+
+    return result;
+}
+
+#ifdef cimgblur_internal_boxfilter
+
+// see cimg_library::CImg::cimg_blur_box_apply
+static inline
+T
+get_data(const T *ptr,
+         const int N,
+         const std::size_t off,
+         const bool boundary_conditions,
+         const int x)
+{
+    assert(N >= 1);
+    if (x < 0) {
+        return boundary_conditions ? ptr[0] : T();
+    }
+    if (x >= N) {
+        return boundary_conditions ? ptr[(N - 1) * off] : T();
+    }
+
+    return ptr[x * off];
+}
+
+// [internal] Apply a box/triangle/quadratic filter (used by CImg<T>::boxfilter() and CImg<T>::blur_box()).
+/**
+   \param ptr the pointer of the data
+   \param N size of the data
+   \param boxsize Size of the box filter (can be subpixel).
+   \param off the offset between two data point
+   \param iter number of iterations (1 = box, 2 = triangle, 3 = quadratic)
+   \param order the order of the filter 0 (smoothing), 1st derivtive, 2nd derivative, 3rd derivative
+   \param boundary_conditions Boundary conditions. Can be <tt>{ 0=dirichlet | 1=neumann }</tt>.
+ **/
+// see cimg_library::CImg::cimg_blur_box_apply
+static void
+_cimg_blur_box_apply(T *ptr,
+                     const float boxsize,
+                     const int N,
+                     const std::size_t off,
+                     const int order,
+                     const bool boundary_conditions,
+                     const unsigned int nb_iter)
+{
+    // smooth
+    if ( (boxsize > 1.) && (nb_iter > 0) ) {
+        int w2 = (int)(boxsize - 1) / 2;
+        int winsize = 2 * w2 + 1;
+        double frac = (boxsize - winsize) / 2.;
+        std::vector<T> win(winsize);
+        for (unsigned int iter = 0; iter<nb_iter; ++iter) {
+            // prepare for first iteration
+            double sum = 0; // window sum
+            for (int x = -w2; x <= w2; ++x) {
+                win[x + w2] = get_data(ptr, N, off, boundary_conditions, x);
+                sum += win[x + w2];
+            }
+            int ifirst = 0;
+            int ilast = 2 * w2;
+            T prev = get_data(ptr, N, off, boundary_conditions, -w2 - 1);
+            T next = get_data(ptr, N, off, boundary_conditions, +w2 + 1);
+            // main loop
+            for (int x = 0; x < N - 1; ++x) {
+                // add partial pixels
+                const double sum2 = sum + frac * (prev + next);
+                // fill result
+                ptr[x * off] = sum2 / boxsize;
+                // advance for next iteration
+                prev = win[ifirst];
+                sum -= prev;
+                ifirst = (ifirst + 1) % winsize;
+                ilast = (ilast + 1) % winsize;
+                assert( (ilast + 1) % winsize == ifirst ); // it is a circular buffer
+                win[ilast] = next;
+                sum += next;
+                next = get_data(ptr, N, off, boundary_conditions, x + w2 + 2);
+            }
+            // last iteration
+            // add partial pixels
+            const double sum2 = sum + frac * (prev + next);
+            // fill result
+            ptr[(N - 1) * off] = (T)(sum2 / boxsize);
+        }
+    }
+    // derive
+    switch (order) {
+    case 0:
+        // nothing to do
+        break;
+    case 1: {
+        T p = get_data(ptr, N, off, boundary_conditions, -1);
+        T c = get_data(ptr, N, off, boundary_conditions, 0);
+        T n = get_data(ptr, N, off, boundary_conditions, +1);
+        for (int x = 0; x < N - 1; ++x) {
+            ptr[x * off] = (n - p) / 2.;
+            // advance
+            p = c;
+            c = n;
+            n = get_data(ptr, N, off, boundary_conditions, x + 2);
+        }
+        // last pixel
+        ptr[(N - 1) * off] = (n - p) / 2.;
+    }
+    break;
+    case 2: {
+        T p = get_data(ptr, N, off, boundary_conditions, -1);
+        T c = get_data(ptr, N, off, boundary_conditions, 0);
+        T n = get_data(ptr, N, off, boundary_conditions, +1);
+        for (int x = 0; x < N - 1; ++x) {
+            ptr[x * off] = n - 2 * c + p;
+            // advance
+            p = c;
+            c = n;
+            n = get_data(ptr, N, off, boundary_conditions, x + 2);
+        }
+        // last pixel
+        ptr[(N - 1) * off] = n - 2 * c + p;
+    }
+    break;
+    }
+} // _cimg_box_apply
+
+//! Box/Triangle/Quadratic filter.
+/**
+   \param width width of the box filter
+   \param iter number of iterations (1 = box, 2 = triangle, 3 = quadratic)
+   \param order the order of the filter 0,1,2,3
+   \param axis  Axis along which the filter is computed. Can be <tt>{ 'x' | 'y' | 'z' | 'c' }</tt>.
+   \param boundary_conditions Boundary conditions. Can be <tt>{ 0=dirichlet | 1=neumann }</tt>.
+ **/
+/*
+ The box filter of width s has the impulse response:
+ x < -s/2 or x > s/2: y = 0
+ x >= -s/2 and x <= s/2: y = 1/s
+
+ The triangle filter of width s has the impulse response:
+ x < -s or x > s: y = 0
+ x >= -s and x <= 0: y = 1/s + x/(s*s) = int(1/s^2, t = -(1/2)*s .. x+(1/2)*s)
+ x > 0 and x <= s: y = 1/s - x/(s*s)
+
+ The quadratic filter of width s has the impulse response:
+ x < -s*3/2 or x > s*3/2: y = 0
+ x >= -s*3/2 and x <= -s/2: y = (4*x^2 + 12*x*s + 9s^2) / (8s^3) = simplify(int((1/s)*(1/s+t/(s*s)), t = -s .. x+(1/2)*s));
+
+ x >= -s/2 and x <= s/2: y = (-4x^2 + 3s^2) / (4s^3) = simplify(int((1/s)*(1/s+t/(s*s)), t = x-(1/2)*s .. 0)+int((1/s)*(1/s-t/(s*s)), t = 0 .. x+(1/2)*s));
+
+ x >= s/2 and x <= s*3/2: y = (4x^2 - 12xs + 9s^2) / (8s^3)
+
+ The equation of a step edge is:
+ x<=0: y=0
+ x>0: y=1
+
+ The convolution of the step edge with the box filter of width s is:
+ x < -s/2: y = 0
+ x >= -s/2 and x <= s/2: y = 1/2 + x/s
+ x > s/2: y = 1
+ 
+ The convolution of the step edge with the triangle filter of width s is:
+ x < -s: y = 0
+ x >= -s and x <= 0: y = 1/2 + x/s + x^2/(2*s^2)
+ x > 0 and x <= s: y = 1/2 + x/s - x^2/(2*s^2)
+ x > s: y = 1
+ */
+// see cimg_library::CImg::boxfilter(), this function has the additional parameter "order" to compute derivatives
+static void
+boxfilter(CImg<T>& img,
+          const float boxsize,
+          const int order,
+          const char axis = 'x',
+          const bool boundary_conditions = true,
+          const unsigned int nb_iter = 1)
+{
+    if ( img.is_empty() || !boxsize || ( (boxsize <= 1.f) && !order ) ) {
+        return /* *this*/;
+    }
+    const unsigned int _width = img._width, _height = img._height, _depth = img._depth, _spectrum = img._spectrum;
+    const char naxis = cimg::lowercase(axis); // was cimg::uncase(axis) before CImg 1.7.2
+    const float nboxsize = (boxsize >= 0) ? boxsize : -boxsize * (naxis=='x'?_width:
+                                                                  naxis=='y'?_height:
+                                                                  naxis=='z'?_depth:
+                                                                  _spectrum) / 100;
+    switch (naxis) {
+    case 'x': {
+        cimg_pragma_openmp(parallel for collapse(3) if (_width>=256 && _height*_depth*_spectrum>=16))
+        cimg_forYZC(img, y, z, c)
+        _cimg_blur_box_apply(img.data(0, y, z, c), nboxsize, img._width, 1U, order, boundary_conditions, nb_iter);
+        break;
+    }
+    case 'y': {
+        cimg_pragma_openmp(parallel for collapse(3) if (_width>=256 && _height*_depth*_spectrum>=16))
+        cimg_forXZC(img, x, z, c)
+        _cimg_blur_box_apply(img.data(x, 0, z, c), nboxsize, _height, static_cast<std::size_t>(_width), order, boundary_conditions, nb_iter);
+        break;
+    }
+    case 'z': {
+        cimg_pragma_openmp(parallel for collapse(3) if (_width>=256 && _height*_depth*_spectrum>=16))
+        cimg_forXYC(img, x, y, c)
+        _cimg_blur_box_apply(img.data(x, y, 0, c), nboxsize, _depth, static_cast<std::size_t>(_width) * _height,
+                             order, boundary_conditions, nb_iter);
+        break;
+    }
+    default: {
+        cimg_pragma_openmp(parallel for collapse(3) if (_width>=256 && _height*_depth*_spectrum>=16))
+        cimg_forXYZ(img, x, y, z)
+        _cimg_blur_box_apply(img.data(x, y, z, 0), nboxsize, _spectrum, static_cast<std::size_t>(_width) * _height * _depth,
+                             order, boundary_conditions, nb_iter);
+    }
+    }
+    /* *this*/
+}
+#endif // cimgblur_internal_boxfilter
+
+#ifdef cimgblur_internal_vanvliet
+// [internal] Apply a recursive filter (used by CImg<T>::vanvliet()).
+/**
+   \param ptr the pointer of the data
+   \param filter the coefficient of the filter in the following order [n,n-1,n-2,n-3].
+   \param N size of the data
+   \param off the offset between two data point
+   \param order the order of the filter 0 (smoothing), 1st derivtive, 2nd derivative, 3rd derivative
+   \param boundary_conditions Boundary conditions. Can be <tt>{ 0=dirichlet | 1=neumann }</tt>.
+   \note dirichlet boundary conditions have a strange behavior. And
+   boundary condition should be corrected using Bill Triggs method (IEEE trans on Sig Proc 2005).
+ **/
+template <int K>
+static void
+_cimg_recursive_apply(T *data,
+                      const double filter[],
+                      const int N,
+                      const std::size_t off,
+                      const int order,
+                      const bool boundary_conditions)
+{
+    double val[K];  // res[n,n-1,n-2,n-3,..] or res[n,n+1,n+2,n+3,..]
+    const double
+        sumsq = filter[0],
+        sum = sumsq * sumsq,
+        b1 = filter[1], b2 = filter[2], b3 = filter[3],
+        a3 = b3,
+        a2 = b2,
+        a1 = b1,
+        scaleM = 1.0 / ( (1.0 + a1 - a2 + a3) * (1.0 - a1 - a2 - a3) * (1.0 + a2 + (a1 - a3) * a3) );
+    double M[9]; // Triggs matrix (for K == 4)
+
+    if (K == 4) {
+        M[0] = scaleM * (-a3 * a1 + 1.0 - a3 * a3 - a2);
+        M[1] = scaleM * (a3 + a1) * (a2 + a3 * a1);
+        M[2] = scaleM * a3 * (a1 + a3 * a2);
+        M[3] = scaleM * (a1 + a3 * a2);
+        M[4] = -scaleM * (a2 - 1.0) * (a2 + a3 * a1);
+        M[5] = -scaleM * a3 * (a3 * a1 + a3 * a3 + a2 - 1.0);
+        M[6] = scaleM * (a3 * a1 + a2 + a1 * a1 - a2 * a2);
+        M[7] = scaleM * (a1 * a2 + a3 * a2 * a2 - a1 * a3 * a3 - a3 * a3 * a3 - a3 * a2 + a3);
+        M[8] = scaleM * a3 * (a1 + a3 * a2);
+    }
+    switch (order) {
+    case 0: {
+        const double iplus = (boundary_conditions ? data[(N - 1) * off] : 0);
+        for (int pass = 0; pass < 2; ++pass) {
+            if ( !pass || ( K != 4) ) {
+                for (int k = 1; k < K; ++k) {
+                    val[k] = (boundary_conditions ? *data / sumsq : 0);
+                }
+            } else {
+                /* apply Triggs border condition */
+                const double
+                    uplus = iplus / (1.0 - a1 - a2 - a3),
+                    vplus = uplus / (1.0 - b1 - b2 - b3),
+                    p1 = val[1],
+                    p2 = val[2],
+                    p3 = val[3],
+                    unp = p1 - uplus,
+                    unp1 = p2 - uplus,
+                    unp2 = p3 - uplus;
+                val[0] = (M[0] * unp + M[1] * unp1 + M[2] * unp2 + vplus) * sum;
+                val[1] = (M[3] * unp + M[4] * unp1 + M[5] * unp2 + vplus) * sum;
+                val[2] = (M[6] * unp + M[7] * unp1 + M[8] * unp2 + vplus) * sum;
+                *data = (T)val[0];
+                data -= off;
+                for (int k = K - 1; k > 0; --k) {
+                    val[k] = val[k - 1];
+                }
+            }
+            for (int n = (pass && K == 4); n < N; ++n) {
+                val[0] = (*data);
+                if (pass) {
+                    val[0] *= sum;
+                }
+                for (int k = 1; k < K; ++k) {
+                    val[0] += val[k] * filter[k];
+                }
+                *data = (T)val[0];
+                if (!pass) {
+                    data += off;
+                } else {
+                    data -= off;
+                }
+                for (int k = K - 1; k > 0; --k) {
+                    val[k] = val[k - 1];
+                }
+            }
+            if (!pass) {
+                data -= off;
+            }
+        }
+    }
+    break;
+    case 1: {
+        double x[3];     // [front,center,back]
+        for (int pass = 0; pass < 2; ++pass) {
+            if ( !pass || ( K != 4) ) {
+                for (int k = 0; k < 3; ++k) {
+                    x[k] = (boundary_conditions ? *data : 0);
+                }
+                for (int k = 0; k < K; ++k) {
+                    val[k] = 0;
+                }
+            } else {
+                /* apply Triggs border condition */
+                const double
+                    unp = val[1],
+                    unp1 = val[2],
+                    unp2 = val[3];
+                val[0] = (M[0] * unp + M[1] * unp1 + M[2] * unp2) * sum;
+                val[1] = (M[3] * unp + M[4] * unp1 + M[5] * unp2) * sum;
+                val[2] = (M[6] * unp + M[7] * unp1 + M[8] * unp2) * sum;
+                *data = (T)val[0];
+                data -= off;
+                for (int k = K - 1; k > 0; --k) {
+                    val[k] = val[k - 1];
+                }
+            }
+            for (int n = (pass && K == 4); n < N - 1; ++n) {
+                if (!pass) {
+                    x[0] = *(data + off);
+                    val[0] = 0.5f * (x[0] - x[2]);
+                } else {
+                    val[0] = (*data) * sum;
+                }
+                for (int k = 1; k < K; ++k) {
+                    val[0] += val[k] * filter[k];
+                }
+                *data = (T)val[0];
+                if (!pass) {
+                    data += off;
+                    for (int k = 2; k > 0; --k) {
+                        x[k] = x[k - 1];
+                    }
+                } else {
+                    data -= off;
+                }
+                for (int k = K - 1; k > 0; --k) {
+                    val[k] = val[k - 1];
+                }
+            }
+            *data = (T)0;
+        }
+    }
+    break;
+    case 2: {
+        double x[3];     // [front,center,back]
+        for (int pass = 0; pass < 2; ++pass) {
+            if ( !pass || ( K != 4) ) {
+                for (int k = 0; k < 3; ++k) {
+                    x[k] = (boundary_conditions ? *data : 0);
+                }
+                for (int k = 0; k < K; ++k) {
+                    val[k] = 0;
+                }
+            } else {
+                /* apply Triggs border condition */
+                const double
+                    unp = val[1],
+                    unp1 = val[2],
+                    unp2 = val[3];
+                val[0] = (M[0] * unp + M[1] * unp1 + M[2] * unp2) * sum;
+                val[1] = (M[3] * unp + M[4] * unp1 + M[5] * unp2) * sum;
+                val[2] = (M[6] * unp + M[7] * unp1 + M[8] * unp2) * sum;
+                *data = (T)val[0];
+                data -= off;
+                for (int k = K - 1; k > 0; --k) {
+                    val[k] = val[k - 1];
+                }
+            }
+            for (int n = (pass && K == 4); n < N - 1; ++n) {
+                if (!pass) {
+                    x[0] = *(data + off); val[0] = (x[1] - x[2]);
+                } else                                                            {
+                    x[0] = *(data - off); val[0] = (x[2] - x[1]) * sum;
+                }
+                for (int k = 1; k < K; ++k) {
+                    val[0] += val[k] * filter[k];
+                }
+                *data = (T)val[0];
+                if (!pass) {
+                    data += off;
+                } else {
+                    data -= off;
+                }
+                for (int k = 2; k > 0; --k) {
+                    x[k] = x[k - 1];
+                }
+                for (int k = K - 1; k > 0; --k) {
+                    val[k] = val[k - 1];
+                }
+            }
+            *data = (T)0;
+        }
+    }
+    break;
+    case 3: {
+        double x[3];     // [front,center,back]
+        for (int pass = 0; pass < 2; ++pass) {
+            if ( !pass || ( K != 4) ) {
+                for (int k = 0; k < 3; ++k) {
+                    x[k] = (boundary_conditions ? *data : 0);
+                }
+                for (int k = 0; k < K; ++k) {
+                    val[k] = 0;
+                }
+            } else {
+                /* apply Triggs border condition */
+                const double
+                    unp = val[1],
+                    unp1 = val[2],
+                    unp2 = val[3];
+                val[0] = (M[0] * unp + M[1] * unp1 + M[2] * unp2) * sum;
+                val[1] = (M[3] * unp + M[4] * unp1 + M[5] * unp2) * sum;
+                val[2] = (M[6] * unp + M[7] * unp1 + M[8] * unp2) * sum;
+                *data = (T)val[0];
+                data -= off;
+                for (int k = K - 1; k > 0; --k) {
+                    val[k] = val[k - 1];
+                }
+            }
+            for (int n = (pass && K == 4); n < N - 1; ++n) {
+                if (!pass) {
+                    x[0] = *(data + off); val[0] = (x[0] - 2 * x[1] + x[2]);
+                } else                                                                     {
+                    x[0] = *(data - off); val[0] = 0.5f * (x[2] - x[0]) * sum;
+                }
+                for (int k = 1; k < K; ++k) {
+                    val[0] += val[k] * filter[k];
+                }
+                *data = (T)val[0];
+                if (!pass) {
+                    data += off;
+                } else {
+                    data -= off;
+                }
+                for (int k = 2; k > 0; --k) {
+                    x[k] = x[k - 1];
+                }
+                for (int k = K - 1; k > 0; --k) {
+                    val[k] = val[k - 1];
+                }
+            }
+            *data = (T)0;
+        }
+    }
+    break;
+    } // switch
+} // _cimg_recursive_apply
+
+//! Van Vliet recursive Gaussian filter.
+/**
+   \param sigma standard deviation of the Gaussian filter
+   \param order the order of the filter 0,1,2,3
+   \param axis  Axis along which the filter is computed. Can be <tt>{ 'x' | 'y' | 'z' | 'c' }</tt>.
+   \param boundary_conditions Boundary conditions. Can be <tt>{ 0=dirichlet | 1=neumann }</tt>.
+   \note dirichlet boundary condition has a strange behavior
+
+   I.T. Young, L.J. van Vliet, M. van Ginkel, Recursive Gabor filtering.
+   IEEE Trans. Sig. Proc., vol. 50, pp. 2799-2805, 2002.
+
+   (this is an improvement over Young-Van Vliet, Sig. Proc. 44, 1995)
+
+   Boundary conditions (only for order 0) using Triggs matrix, from
+   B. Triggs and M. Sdika. Boundary conditions for Young-van Vliet
+   recursive filtering. IEEE Trans. Signal Processing,
+   vol. 54, pp. 2365-2367, 2006.
+ **/
+void
+vanvliet(CImg<T>& img,
+         const float sigma,
+         const int order,
+         const char axis = 'x',
+         const bool boundary_conditions = true)
+{
+    if ( img.is_empty() ) {
+        return /* *this*/;
+    }
+    const unsigned int _width = img._width, _height = img._height, _depth = img._depth, _spectrum = img._spectrum;
+    const char naxis = cimg::uncase(axis);
+    const float nsigma = sigma >= 0 ? sigma : -sigma * (naxis == 'x' ? _width : naxis == 'y' ? _height : naxis == 'z' ? _depth : _spectrum) / 100;
+    if ( img.is_empty() || ( (nsigma < 0.1f) && !order ) ) {
+        return /* *this*/;
+    }
+    const double
+        nnsigma = nsigma < 0.1f ? 0.1f : nsigma,
+        m0 = 1.16680, m1 = 1.10783, m2 = 1.40586,
+        m1sq = m1 * m1, m2sq = m2 * m2,
+        q = ( nnsigma < 3.556 ? -0.2568 + 0.5784 * nnsigma + 0.0561 * nnsigma * nnsigma : 2.5091 + 0.9804 * (nnsigma - 3.556) ),
+        qsq = q * q,
+        scale = (m0 + q) * (m1sq + m2sq + 2 * m1 * q + qsq),
+        b1 = -q * (2 * m0 * m1 + m1sq + m2sq + (2 * m0 + 4 * m1) * q + 3 * qsq) / scale,
+        b2 = qsq * (m0 + 2 * m1 + 3 * q) / scale,
+        b3 = -qsq * q / scale,
+        B = ( m0 * (m1sq + m2sq) ) / scale;
+    double filter[4];
+    filter[0] = B; filter[1] = -b1; filter[2] = -b2; filter[3] = -b3;
+    switch (naxis) {
+    case 'x': {
+        cimg_pragma_openmp(parallel for collapse(3) if (_width>=256 && _height*_depth*_spectrum>=16))
+        cimg_forYZC(img, y, z, c)
+        _cimg_recursive_apply<4>(img.data(0, y, z, c), filter, img._width, 1U, order, boundary_conditions);
+    }
+    break;
+    case 'y': {
+        cimg_pragma_openmp(parallel for collapse(3) if (_width>=256 && _height*_depth*_spectrum>=16))
+        cimg_forXZC(img, x, z, c)
+        _cimg_recursive_apply<4>(img.data(x, 0, z, c), filter, _height, static_cast<std::size_t>(_width), order, boundary_conditions);
+    }
+    break;
+    case 'z': {
+        cimg_pragma_openmp(parallel for collapse(3) if (_width>=256 && _height*_depth*_spectrum>=16))
+        cimg_forXYC(img, x, y, c)
+        _cimg_recursive_apply<4>(img.data(x, y, 0, c), filter, _depth, static_cast<std::size_t>(_width) * _height,
+                                 order, boundary_conditions);
+    }
+    break;
+    default: {
+        cimg_pragma_openmp(parallel for collapse(3) if (_width>=256 && _height*_depth*_spectrum>=16))
+        cimg_forXYZ(img, x, y, z)
+        _cimg_recursive_apply<4>(img.data(x, y, z, 0), filter, _spectrum, static_cast<std::size_t>(_width) * _height * _depth,
+                                 order, boundary_conditions);
+    }
+    }
+    /* *this*/
+} // vanvliet
+
+#endif // cimg_version < 160
+
+/// Blur plugin
+struct CImgBlurParams
+{
+    double sizex, sizey; // sizex takes PixelAspectRatio into account
+    double par; // the source pixel aspect ratio, 1 if not connected (Coords::parOrOne)
+    double erodeSize;
+    double erodeSizeX, erodeSizeY; // ErodeBlur version 5: the signed sizes (x not divided by the PAR)
+    int erodeQuality; // ErodeBlur version 5
+    double erodeBlur;
+    double sharpenSoftenAmount;
+    double sharpenSoftenMinimum; // version 5
+    double sharpenSoftenMaximum; // version 5
+    int orderX;
+    int orderY;
+    double bloomRatio;
+    int count;
+    bool edgeExtendPremult;
+    double edgeExtendSize;
+    bool edgeExtendUnpremult;
+    ColorspaceEnum colorspace;
+    int boundary_i;
+    FilterEnum filter;
+    EdgeDetectFilterEnum edgeDetectFilter;
+    EdgeDetectMultiChannelEnum edgeDetectMultiChannel;
+    bool edgeDetectOutputAlpha; // one edge matte, written into alpha
+    bool edgeDetectAlphaIsInput; // Process A: the alpha channel is also an input (edgeDetectOutputAlpha)
+    bool edgeDetectNormalize; // divide the Sobel and Prewitt kernels by 8 and 6 (always in version 4)
+    bool edgeDetectNMS;
+    double edgeDetectThreshold;
+    bool expandRoD;
+    bool cropToFormat;
+    double alphaThreshold;
+    const char *unknownChoice; // the error message of a Choice value that is not an option (#499), else NULL
+};
+
+enum BlurPluginEnum
+{
+    eBlurPluginBlur,
+    eBlurPluginLaplacian,
+    eBlurPluginSharpen,
+    eBlurPluginSoften,
+    eBlurPluginChromaBlur,
+    eBlurPluginBloom,
+    eBlurPluginErodeBlur,
+    eBlurPluginEdgeExtend,
+    eBlurPluginEdgeDetect,
+};
+
+// Blur, Laplacian, Sharpen and Soften: the plug-ins that have the FIR Gaussian filter from version 5
+inline bool
+isFIRFamily(BlurPluginEnum blurPlugin)
+{
+    switch (blurPlugin) {
+    case eBlurPluginBlur:
+    case eBlurPluginLaplacian:
+    case eBlurPluginSharpen:
+    case eBlurPluginSoften:
+        return true;
+    case eBlurPluginChromaBlur:
+    case eBlurPluginBloom:
+    case eBlurPluginErodeBlur:
+    case eBlurPluginEdgeExtend:
+    case eBlurPluginEdgeDetect:
+        break;
+    }
+
+    return false;
+}
+
+// the latest major version of each plug-in
+inline int
+latestMajorVersion(BlurPluginEnum blurPlugin)
+{
+    if ( isFIRFamily(blurPlugin) ) {
+        return kPluginVersionMajorFIR;
+    }
+
+    if (blurPlugin == eBlurPluginErodeBlur) {
+        return kPluginVersionMajorErodeBlur;
+    }
+
+    return (blurPlugin == eBlurPluginEdgeDetect) ? kPluginVersionMajorEdgeDetect : kPluginVersionMajor;
+}
+
+// true if the plug-in version has the FIR Gaussian filter (the default)
+inline bool
+hasFIRGaussian(BlurPluginEnum blurPlugin,
+               int majorVersion)
+{
+    return isFIRFamily(blurPlugin) && majorVersion >= kPluginVersionMajorFIR;
+}
+
+// true if the plug-in version has the Minimum and Maximum parameters: Sharpen and Soften from version 5
+inline bool
+hasSharpenMinMax(BlurPluginEnum blurPlugin,
+                 int majorVersion)
+{
+    return (blurPlugin == eBlurPluginSharpen || blurPlugin == eBlurPluginSoften) && hasFIRGaussian(blurPlugin, majorVersion);
+}
+
+// ErodeBlur version 5 (#433, #491): the erosion radii along x and y (in pixels, at the render scale), the
+// sizes of the FIR Gaussian blur (makeFirKernel) along x and y, and erosion or dilation
+struct ErodeBlurGeometry
+{
+    double rx = 0.; // the erosion radii
+    double ry = 0.;
+    double sx = 0.; // the blur sizes: r + max(r, 1)
+    double sy = 0.;
+    bool erode = false; // else a dilation
+};
+
+// sizeX and sizeY are the signed sizes in pixels (positive: erode). When their signs differ, only the larger
+// one (x if they are equal) is applied, and the other one is taken as 0. When one of them is 0 (or tiny), it
+// is raised to the other one, or to 0.2 if the other one is larger: both axes are always blurred, unless both
+// are 0 (no change).
+inline ErodeBlurGeometry
+erodeBlurGeometry(double sizeX,
+                  double sizeY)
+{
+    ErodeBlurGeometry g;
+    double rx = std::abs(sizeX);
+    double ry = std::abs(sizeY);
+    if ( !(rx > 0.) ) { // also NaN
+        rx = 0.;
+    }
+    if ( !(ry > 0.) ) {
+        ry = 0.;
+    }
+    if (rx == 0. && ry == 0.) {
+        return g; // no change
+    }
+    if ( (sizeX > 0. && sizeY < 0.) || (sizeX < 0. && sizeY > 0.) ) {
+        if (rx >= ry) {
+            ry = 0.;
+            g.erode = (sizeX > 0.);
+        } else {
+            rx = 0.;
+            g.erode = (sizeY > 0.);
+        }
+    } else {
+        g.erode = (sizeX > 0. || sizeY > 0.);
+    }
+    constexpr double kMinRadius = 0.2;
+    const double rmin = (std::min)( kMinRadius, (std::max)(rx, ry) );
+    g.rx = (std::max)(rx, rmin);
+    g.ry = (std::max)(ry, rmin);
+    g.sx = g.rx + (std::max)(g.rx, 1.);
+    g.sy = g.ry + (std::max)(g.ry, 1.);
+
+    return g;
+}
+
+// ErodeBlur version 5 (#490): the integer factor by which a line is reduced before the FIR Gaussian blur of
+// the given size, for the given Quality (1: no reduction). It is 1 while the kernel radius
+// R = floor(1.5 size) is at most 1.5 Quality, and then grows by one each time 2R reaches 3 Quality k
+// (k = 1, 2...), give or take one: for an even Quality, 2R must exceed 3 Quality k + 1; for an odd Quality,
+// 2R must exceed 3 Quality k (k = 1), reach it (k even) or reach 3 Quality k - 1 (k odd, from 3). These give
+// the same factors as the tests/nuke reference.
+inline int
+erodeBlurQualityFactor(double size,
+                       int quality)
+{
+    const long long q = (std::max)(1, quality);
+    const long long twiceRadius = 2LL * firGaussianRadius(size);
+    // the factors below kStart are passed: 2R >= 3 q (kStart + 2) > every threshold of k < kStart
+    const long long kStart = (std::max)(1LL, twiceRadius / (3 * q) - 2);
+    long long f = kStart;
+    for (long long k = kStart; ; ++k) {
+        const long long n = 3 * q * k;
+        long long threshold;
+        if (q % 2 == 0) {
+            threshold = n + 2;
+        } else if (k == 1) {
+            threshold = n + 1;
+        } else {
+            threshold = (k % 2 == 0) ? n : n - 1;
+        }
+        if (twiceRadius < threshold) {
+            break;
+        }
+        f = k + 1;
+    }
+
+    return static_cast<int>( (std::min)(f, static_cast<long long>(kFirGaussianMaxRadius)) );
+}
+
+// floor(a / b) for b > 0
+inline std::ptrdiff_t
+floorDiv(std::ptrdiff_t a,
+         std::ptrdiff_t b)
+{
+    return (a >= 0) ? a / b : -( (-a + b - 1) / b );
+}
+
+// ErodeBlur version 5 (#490): the FIR Gaussian blur of the given size along one axis, with the reduction
+// factor f of erodeBlurQualityFactor(). With f > 1, each line is reduced by averaging blocks of f pixels
+// (aligned on the multiples of f of the pixel coordinates, the pixels outside the source region
+// [rod0, rod1) repeating the nearest one), blurred by the FIR Gaussian of size/f (the reduced line repeating
+// its end values), then enlarged by linear interpolation: along x, pixel X takes the reduced value at
+// (X - floor(f/2))/f; along y, pixel Y takes it at (Y + 0.5)/f - 0.5. origin is the pixel coordinate of the
+// first sample of the lines. Returns false if aborted() returned true.
+template <typename Aborted>
+bool
+erodeBlurAxis(cimg_library::CImg<cimgpix_t>& img,
+              double size,
+              int quality,
+              Axis axis,
+              int origin,
+              int rod0,
+              int rod1,
+              Aborted aborted)
+{
+    const int f = erodeBlurQualityFactor(size, quality);
+    if (f <= 1) {
+        return firGaussian(img, size, 0, axis, /*neumann=*/true, aborted);
+    }
+    if ( img.is_empty() ) {
+        return true;
+    }
+    const int radius = firGaussianRadius(size / f);
+    std::vector<double> kernel(1, 1.);
+    if (radius > 0) {
+        kernel = makeFirKernel(size / f, radius);
+    }
+    const ImageLines imageLines(img, axis);
+    const std::ptrdiff_t n = imageLines.n();
+    const std::ptrdiff_t stride = imageLines.stride();
+    const std::ptrdiff_t nLines = imageLines.count();
+    // the samples that are read: those of the source region, within the lines
+    const std::ptrdiff_t i0 = (std::max)(std::ptrdiff_t(0), static_cast<std::ptrdiff_t>(rod0) - origin);
+    const std::ptrdiff_t i1 = (std::min)(n, static_cast<std::ptrdiff_t>(rod1) - origin) - 1;
+    const std::ptrdiff_t iMin = (i0 <= i1) ? i0 : 0;
+    const std::ptrdiff_t iMax = (i0 <= i1) ? i1 : n - 1;
+    // the reduced pixels of the source region
+    const std::ptrdiff_t lowMin = floorDiv(origin + iMin, f);
+    const std::ptrdiff_t lowMax = floorDiv(origin + iMax, f);
+    // the position, in reduced pixels, of the sample i
+    auto position = [&](std::ptrdiff_t i) -> double {
+        const double X = static_cast<double>(origin + i);
+        return (axis == Axis::eX) ? (X - f / 2) / f : (X + 0.5) / f - 0.5;
+    };
+    auto clampLow = [&](std::ptrdiff_t k) -> std::ptrdiff_t {
+        return (std::min)( (std::max)(k, lowMin), lowMax );
+    };
+    const std::ptrdiff_t kOut0 = clampLow( static_cast<std::ptrdiff_t>( std::floor( position(0) ) ) );
+    const std::ptrdiff_t kOut1 = clampLow( static_cast<std::ptrdiff_t>( std::floor( position(n - 1) ) ) + 1 );
+    const std::ptrdiff_t kNeed0 = clampLow(kOut0 - radius);
+    const std::ptrdiff_t kNeed1 = clampLow(kOut1 + radius);
+    // the reduced lines are short: this path runs without OpenMP (the f = 1 path, firGaussian(), uses it)
+    std::vector<double> low(kNeed1 - kNeed0 + 1);
+    std::vector<double> blurred(kOut1 - kOut0 + 1);
+    std::vector<double> line(n);
+    const std::ptrdiff_t block = 256; // lines between two calls to aborted()
+    for (std::ptrdiff_t l = 0; l < nLines; ++l) {
+        if ( (l % block == 0) && aborted() ) {
+            return false;
+        }
+        cimgpix_t* const p = imageLines.start(l);
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            line[i] = p[i * stride];
+        }
+        for (std::ptrdiff_t k = kNeed0; k <= kNeed1; ++k) {
+            double sum = 0.;
+            for (int j = 0; j < f; ++j) {
+                const std::ptrdiff_t i = (std::min)( (std::max)(k * f + j - origin, iMin), iMax );
+                sum += line[i];
+            }
+            low[k - kNeed0] = sum / f;
+        }
+        for (std::ptrdiff_t k = kOut0; k <= kOut1; ++k) {
+            double v = kernel[0] * low[k - kNeed0];
+            for (int t = 1; t <= radius; ++t) {
+                v += kernel[t] * (low[clampLow(k - t) - kNeed0] + low[clampLow(k + t) - kNeed0]);
+            }
+            blurred[k - kOut0] = v;
+        }
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            const double u = position(i);
+            const double k = std::floor(u);
+            const double frac = u - k;
+            const std::ptrdiff_t k0 = clampLow( static_cast<std::ptrdiff_t>(k) );
+            const std::ptrdiff_t k1 = clampLow(static_cast<std::ptrdiff_t>(k) + 1);
+            p[i * stride] = static_cast<cimgpix_t>( (1. - frac) * blurred[k0 - kOut0] + frac * blurred[k1 - kOut0] );
+        }
+    }
+
+    return true;
+}
+
+// ErodeBlur version 5 (#433): the remap thresholds, t0 to 0 and t1 to 1 (t1 <= t0 with a negative Blur: a
+// step at t0)
+struct ErodeBlurThresholds
+{
+    double t0;
+    double t1;
+};
+
+// The thresholds for an erosion (or a dilation) of radius r (the geometric mean of the x and y radii, in
+// pixels, > 0), and the Blur parameter.
+// For a dilation, the low threshold is c - kLow/r (at least 0), and the high one, at Blur 0, is c + kHigh/r
+// (r > 1) or (1 + r - r^2)/(1 + 3r) (r <= 1). The two branches do not meet at r = 1 (0.2435 and 0.25): the
+// output jumps by about 0.003 next to the edge, as in the tests/nuke reference. Blur moves the high threshold
+// linearly: to 0.5 at Blur 1 for r > 1, by r^2/(1 + 3r) per unit of Blur for r <= 1, up to 1 at most (with
+// a negative Blur, it is not limited, and may cross the low one). An erosion uses 1 minus these thresholds, in
+// reverse order. The constants are fitted to the tests/nuke reference images (within 1e-6, sizes up to 7.5 pixels).
+// As the size goes to 0, the blur (of width 1) still moves the edge pixels by about 0.056: only size 0 is an
+// identity.
+inline ErodeBlurThresholds
+erodeBlurThresholds(double r,
+                    double blur,
+                    bool erode)
+{
+    constexpr double c = 0.1192628;
+    constexpr double kLow = 0.1094728;
+    constexpr double kHigh = 0.1242772;
+    const double low = (std::max)(0., c - kLow / r);
+    const bool partial = (r <= 1.);
+    const double high0 = partial ? (1. + r - r * r) / (1. + 3. * r) : c + kHigh / r;
+    const double step = partial ? r * r / (1. + 3. * r) : 0.5 - high0;
+    const double high = (std::min)(high0 + blur * step, 1.);
+    if (erode) {
+        return {1. - high, 1. - low};
+    }
+
+    return {low, high};
+}
+
+/*
+The convolution of the step edge with the triangle filter of width s is:
+x < -s: y = 0
+x >= -s and x <= 0: y = 1/2 + x/s + x^2/(2*s^2)
+x > 0 and x <= s: y = 1/2 + x/s - x^2/(2*s^2)
+x > s: y = 1
+*/
+static double
+blurredStep(double s, double x)
+{
+    if (s <= 0) {
+        return (x >= 0) ? 1. : 0.;
+    }
+    if (x <= -s) {
+        return 0.;
+    }
+    if (x >= s) {
+        return 1.;
+    }
+    double x_over_s = x/s;
+    return 0.5 + x_over_s * (1. + (x < 0 ? 0.5 : -0.5) * x_over_s);
+}
+
+static void
+mergeOver(const CImg<cimgpix_t> &cimgA, const CImg<cimgpix_t> &cimgB, CImg<cimgpix_t> &cimgOut)
+{
+    assert(cimgA.width() == cimgB.width() &&
+           cimgA.height() == cimgB.height() &&
+           cimgA.depth() == cimgB.depth() &&
+           cimgA.spectrum() == cimgB.spectrum() &&
+           cimgA.width() == cimgOut.width() &&
+           cimgA.width() == cimgOut.width() &&
+           cimgA.depth() == cimgOut.depth() &&
+           cimgA.spectrum() == cimgOut.spectrum() &&
+           cimgA.depth() == 1 &&
+           cimgA.spectrum() == 4);
+
+    cimg_pragma_openmp(parallel for collapse(2) if (cimgA.width()>=256 && cimgA.height()>=16))
+    cimg_forXY(cimgOut, x, y) {
+        cimgpix_t alphaA = cimgA(x, y, 0, 3);
+        for (int c = 0; c < 4; ++c) {
+            cimgOut(x, y, 0, c) = cimgA(x, y, 0, c) + cimgB(x, y, 0, c) * (1 - alphaA);
+        }
+    }
+}
+
+
+static void
+premult(CImg<cimgpix_t> &cimg)
+{
+    assert(cimg.depth() == 1 &&
+           cimg.spectrum() == 4);
+
+    cimg_pragma_openmp(parallel for collapse(2) if (cimg.width()>=256 && cimg.height()>=16))
+    cimg_forXY(cimg, x, y) {
+        cimgpix_t alpha = cimg(x, y, 0, 3);
+        for (int c = 0; c < 3; ++c) {
+            cimg(x, y, 0, c) *= alpha;
+        }
+    }
+}
+
+static void
+unpremult(CImg<cimgpix_t> &cimg)
+{
+    assert(cimg.depth() == 1 &&
+           cimg.spectrum() == 4);
+
+    cimg_pragma_openmp(parallel for collapse(2) if (cimg.width()>=256 && cimg.height()>=16))
+    cimg_forXY(cimg, x, y) {
+        cimgpix_t alpha = cimg(x, y, 0, 3);
+        if (alpha > FLT_EPSILON) {
+            for (int c = 0; c < 3; ++c) {
+                cimg(x, y, 0, c) /= alpha;
+            }
+        }
+    }
+}
+
+
+// convert chromaticity (x,y) and luminance Y to the X and Z tristimulus values
+static inline void
+xyYToXYZ(float x,
+         float y,
+         float Y,
+         float *X,
+         float *Z)
+{
+    // y is zero where the chrominance is zero (e.g. black areas): avoid NaN
+    const float Yy = (y != 0.f) ? (Y / y) : 0.f;
+
+    *X = x * Yy;
+    *Z = (1.f - x - y) * Yy;
+}
+
+
+class CImgBlurPlugin
+    : public CImgFilterPluginHelper<CImgBlurParams, false>
+{
+public:
+
+    CImgBlurPlugin(OfxImageEffectHandle handle,
+                   BlurPluginEnum blurPlugin = eBlurPluginBlur,
+                   int majorVersion = kPluginVersionMajor)
+        : CImgFilterPluginHelper<CImgBlurParams, false>(handle, /*usesMask=*/false,
+                                                        blurPlugin == eBlurPluginChromaBlur ? false : kSupportsComponentRemapping,
+                                                        kSupportsTiles,
+                                                        kSupportsMultiResolution,
+                                                        kSupportsRenderScale,
+                                                        kDefaultUnpremult)
+        , _blurPlugin(blurPlugin)
+        , _edgeDetectRMSSignFix(blurPlugin == eBlurPluginEdgeDetect && majorVersion >= kPluginVersionMajorEdgeDetect)
+        , _sharpenSoftenMinMax( hasSharpenMinMax(blurPlugin, majorVersion) )
+        , _erodeBlurGaussian(blurPlugin == eBlurPluginErodeBlur && majorVersion >= kPluginVersionMajorErodeBlur)
+        , _lastFilter(hasFIRGaussian(blurPlugin, majorVersion) ? eFilterGaussianFIR : eFilterQuadratic)
+        , _edgeDetectV5(blurPlugin == eBlurPluginEdgeDetect && majorVersion >= kPluginVersionMajorEdgeDetect)
+        , _sharpenSoftenAmount(NULL)
+        , _sharpenSoftenMinimum(NULL)
+        , _sharpenSoftenMaximum(NULL)
+        , _size(NULL)
+        , _erodeSize(NULL)
+        , _erodeSize2D(NULL)
+        , _erodeQuality(NULL)
+        , _erodeBlur(NULL)
+        , _uniform(NULL)
+        , _orderX(NULL)
+        , _orderY(NULL)
+        , _bloomRatio(NULL)
+        , _bloomCount(NULL)
+        , _edgeExtendPremult(NULL)
+        , _edgeExtendSize(NULL)
+        , _edgeExtendCount(NULL)
+        , _edgeExtendUnpremult(NULL)
+        , _colorspace(NULL)
+        , _boundary(NULL)
+        , _filter(NULL)
+        , _edgeDetectFilter(NULL)
+        , _edgeDetectMultiChannel(NULL)
+        , _edgeDetectBlur(NULL)
+        , _edgeDetectErode(NULL)
+        , _edgeDetectNMS(NULL)
+        , _edgeDetectThreshold(NULL)
+        , _edgeDetectOutput(NULL)
+        , _edgeDetectNormalize(NULL)
+        , _expandRoD(NULL)
+        , _cropToFormat(NULL)
+        , _alphaThreshold(NULL)
+    {
+        if (_blurPlugin == eBlurPluginSharpen ||
+            _blurPlugin == eBlurPluginSoften) {
+            _sharpenSoftenAmount = fetchDoubleParam(kParamSharpenSoftenAmount);
+        } else {
+            assert( !paramExists(kParamSharpenSoftenAmount) );
+        }
+        if (_sharpenSoftenMinMax) {
+            _sharpenSoftenMinimum = fetchDoubleParam(kParamSharpenSoftenMinimum);
+            _sharpenSoftenMaximum = fetchDoubleParam(kParamSharpenSoftenMaximum);
+            assert(_sharpenSoftenMinimum && _sharpenSoftenMaximum);
+        } else {
+            assert( !paramExists(kParamSharpenSoftenMinimum) && !paramExists(kParamSharpenSoftenMaximum) );
+        }
+        if (_erodeBlurGaussian) {
+            _erodeSize2D = fetchDouble2DParam(kParamErodeSize);
+            _erodeBlur  = fetchDoubleParam(kParamErodeBlur);
+            _erodeQuality = fetchIntParam(kParamErodeQuality);
+        } else if (_blurPlugin == eBlurPluginErodeBlur) {
+            _erodeSize  = fetchDoubleParam(kParamErodeSize);
+            _erodeBlur  = fetchDoubleParam(kParamErodeBlur);
+        } else {
+            // kParamErodeSize and kParamSize have the same value
+            assert( /*!paramExists(kParamErodeSize) &&*/ !paramExists(kParamErodeBlur) );
+        }
+        if (blurPlugin == eBlurPluginEdgeExtend) {
+            _edgeExtendPremult = fetchBooleanParam(kParamEdgeExtendPremult);
+            _edgeExtendSize = fetchDoubleParam(kParamEdgeExtendSize);
+            _edgeExtendCount = fetchIntParam(kParamEdgeExtendCount);
+            _edgeExtendUnpremult = fetchBooleanParam(kParamEdgeExtendUnpremult);
+            assert(_edgeExtendSize && _edgeExtendCount);
+        } else {
+            assert( !paramExists(kParamEdgeExtendPremult) && !paramExists(kParamEdgeExtendSize) && !paramExists(kParamEdgeExtendCount) && !paramExists(kParamEdgeExtendUnpremult) );
+        }
+        if (blurPlugin == eBlurPluginBlur ||
+            blurPlugin == eBlurPluginLaplacian ||
+            blurPlugin == eBlurPluginSharpen ||
+            blurPlugin == eBlurPluginSoften ||
+            blurPlugin == eBlurPluginChromaBlur ||
+            blurPlugin == eBlurPluginBloom) { // not eBlurPluginErodeBlur, eBlurPluginEdgeExtend, eBlurPluginEdgeExtend, eBlurPluginEdgeDetect
+            _size  = fetchDouble2DParam(kParamSize);
+            _uniform = fetchBooleanParam(kParamUniform);
+            assert(_size && _uniform);
+        } else {
+            // kParamErodeSize and kParamSize have the same value
+            assert( /*!paramExists(kParamSize) &&*/ !paramExists(kParamUniform) );
+        }
+        if (blurPlugin == eBlurPluginBlur) {
+            _orderX = fetchIntParam(kParamOrderX);
+            _orderY = fetchIntParam(kParamOrderY);
+            assert(_orderX && _orderY);
+        } else {
+            assert( !paramExists(kParamOrderX) && !paramExists(kParamOrderY) );
+        }
+        if (blurPlugin == eBlurPluginBloom) {
+            _bloomRatio = fetchDoubleParam(kParamBloomRatio);
+            _bloomCount = fetchIntParam(kParamBloomCount);
+            assert(_bloomRatio && _bloomCount);
+        } else {
+            assert(!paramExists(kParamBloomRatio) && !paramExists(kParamBloomCount) );
+        }
+        if (blurPlugin == eBlurPluginChromaBlur) {
+            _colorspace = fetchChoiceParam(kParamColorspace);
+            assert(_colorspace);
+        } else {
+            assert( !paramExists(kParamColorspace) );
+        }
+        if (_blurPlugin == eBlurPluginBlur ||
+            _blurPlugin == eBlurPluginBloom) {
+            _boundary  = fetchChoiceParam(kParamBoundary);
+            assert(_boundary);
+        } else {
+            assert( !paramExists(kParamBoundary) );
+        }
+        if (_blurPlugin == eBlurPluginEdgeDetect) {
+            _edgeDetectFilter = fetchChoiceParam(kParamEdgeDetectFilter);
+            _edgeDetectMultiChannel = fetchChoiceParam(kParamEdgeDetectMultiChannel);
+            _edgeDetectBlur = fetchDoubleParam(kParamEdgeDetectBlur);
+            _edgeDetectErode = fetchDoubleParam(kParamEdgeDetectErode);
+            _edgeDetectNMS = fetchBooleanParam(kParamEdgeDetectNMS);
+            _edgeDetectThreshold = fetchDoubleParam(kParamEdgeDetectThreshold);
+            if ( paramExists(kParamEdgeDetectOutput) ) { // version 5
+                _edgeDetectOutput = fetchChoiceParam(kParamEdgeDetectOutput);
+                _edgeDetectNormalize = fetchBooleanParam(kParamEdgeDetectNormalize);
+                assert(_edgeDetectNormalize);
+            }
+            assert(_edgeDetectFilter && _edgeDetectMultiChannel && _edgeDetectBlur && _edgeDetectErode && _edgeDetectNMS && _edgeDetectThreshold);
+            assert( (_edgeDetectOutput != NULL) == (majorVersion >= kPluginVersionMajorEdgeDetect) );
+        } else {
+            // kParamFilter and kParamEdgeDetectFilter have the same value
+            assert( /*!paramExists(kParamEdgeDetectFilter) &&*/ !paramExists(kParamEdgeDetectMultiChannel) && !paramExists(kParamEdgeDetectBlur) && !paramExists(kParamEdgeDetectErode) && !paramExists(kParamEdgeDetectNMS) && !paramExists(kParamEdgeDetectThreshold) && !paramExists(kParamEdgeDetectOutput) );
+        }
+        if (_blurPlugin == eBlurPluginBlur ||
+            _blurPlugin == eBlurPluginLaplacian ||
+            _blurPlugin == eBlurPluginSharpen ||
+            _blurPlugin == eBlurPluginSoften ||
+            _blurPlugin == eBlurPluginChromaBlur ||
+            _blurPlugin == eBlurPluginBloom ||
+            _blurPlugin == eBlurPluginEdgeExtend) {
+            _filter = fetchChoiceParam(kParamFilter);
+            assert(_filter);
+        } else {
+            // kParamFilter and kParamEdgeDetectFilter have the same value
+            assert( (_blurPlugin == eBlurPluginEdgeDetect) || !paramExists(kParamFilter) );
+        }
+        if (_blurPlugin == eBlurPluginBlur ||
+            _blurPlugin == eBlurPluginBloom ||
+            _blurPlugin == eBlurPluginErodeBlur ||
+            _blurPlugin == eBlurPluginEdgeExtend ||
+            _blurPlugin == eBlurPluginEdgeDetect) {
+            _expandRoD = fetchBooleanParam(kParamExpandRoD);
+            assert(_expandRoD);
+        } else {
+            assert( !paramExists(kParamExpandRoD) );
+        }
+        if ( paramExists(kParamCropToFormat) ) {
+            _cropToFormat = fetchBooleanParam(kParamCropToFormat);
+            assert(_cropToFormat);
+        } else {
+            assert( !paramExists(kParamCropToFormat) );
+        }
+        if (blurPlugin == eBlurPluginBlur || blurPlugin == eBlurPluginBloom) {
+            _alphaThreshold = fetchDoubleParam(kParamAlphaThreshold);
+            assert(_alphaThreshold);
+        } else {
+            assert( !paramExists(kParamAlphaThreshold) );
+        }
+        // On Natron, hide the uniform parameter if it is false and not animated,
+        // since uniform scaling is easy through Natron's GUI.
+        // The parameter is kept for backward compatibility.
+        // Fixes https://github.com/MrKepzie/Natron/issues/1204
+        if ( getImageEffectHostDescription()->isNatron &&
+             _uniform &&
+             !_uniform->getValue() &&
+             ( _uniform->getNumKeys() == 0) ) {
+            _uniform->setIsSecretAndDisabled(true);
+        }
+        updateEdgeDetectEnabled();
+    }
+
+    virtual void changedParam(const InstanceChangedArgs &args,
+                              const std::string &paramName) OVERRIDE FINAL
+    {
+        CImgFilterPluginHelper<CImgBlurParams, false>::changedParam(args, paramName);
+        if ( (paramName == kParamEdgeDetectOutput) || (paramName == kParamEdgeDetectFilter) ) {
+            updateEdgeDetectEnabled();
+        }
+    }
+
+    // EdgeDetect version 5: the Alpha output changes neither the colours nor the RoD, so the
+    // (un)premultiplication and Expand RoD are disabled; Normalize is only for Sobel and Prewitt
+    // (the other filters are normalized)
+    void updateEdgeDetectEnabled()
+    {
+        if (!_edgeDetectOutput) {
+            return;
+        }
+        if (_edgeDetectNormalize && _edgeDetectFilter) {
+            const int filter = _edgeDetectFilter->getValue();
+            _edgeDetectNormalize->setEnabled(filter == eEdgeDetectFilterSobel || filter == eEdgeDetectFilterPrewitt);
+        }
+        const bool outputAlpha = (_edgeDetectOutput->getValue() == eEdgeDetectOutputAlpha);
+        if (_premult) {
+            _premult->setEnabled(!outputAlpha);
+        }
+        if (_premultChannel) {
+            _premultChannel->setEnabled(!outputAlpha);
+        }
+        if (_expandRoD) {
+            _expandRoD->setEnabled(!outputAlpha);
+        }
+    }
+
+    virtual void getValuesAtTime(double time,
+                                 CImgBlurParams& params) OVERRIDE FINAL
+    {
+        assert(_blurPlugin == eBlurPluginBlur ||
+               _blurPlugin == eBlurPluginLaplacian ||
+               _blurPlugin == eBlurPluginSharpen ||
+               _blurPlugin == eBlurPluginSoften ||
+               _blurPlugin == eBlurPluginChromaBlur ||
+               _blurPlugin == eBlurPluginBloom ||
+               _blurPlugin == eBlurPluginErodeBlur ||
+               _blurPlugin == eBlurPluginEdgeExtend ||
+               _blurPlugin == eBlurPluginEdgeDetect);
+
+        if (_blurPlugin == eBlurPluginSharpen) {
+            params.sharpenSoftenAmount = _sharpenSoftenAmount->getValueAtTime(time);
+        } else if (_blurPlugin == eBlurPluginSoften) {
+            params.sharpenSoftenAmount = -_sharpenSoftenAmount->getValueAtTime(time);
+        } else {
+            assert(_blurPlugin == eBlurPluginBlur ||
+                   _blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginBloom ||
+                   _blurPlugin == eBlurPluginErodeBlur ||
+                   _blurPlugin == eBlurPluginEdgeExtend ||
+                   _blurPlugin == eBlurPluginEdgeDetect);
+            assert(!_sharpenSoftenAmount);
+            params.sharpenSoftenAmount = 0.;
+        }
+        // version 5 of Sharpen and Soften; the earlier versions do not reduce or clamp the difference
+        params.sharpenSoftenMinimum = _sharpenSoftenMinimum ? _sharpenSoftenMinimum->getValueAtTime(time) : 0.;
+        params.sharpenSoftenMaximum = _sharpenSoftenMaximum ? _sharpenSoftenMaximum->getValueAtTime(time) : DBL_MAX;
+
+        params.erodeSizeX = params.erodeSizeY = 0.;
+        params.erodeQuality = kParamErodeQualityDefault;
+        if (_erodeBlurGaussian) {
+            // version 5: the signed sizes (see erodeBlurGeometry()); sizex and sizey, their absolute
+            // values (sizex divided by the PAR below), are not used
+            _erodeSize2D->getValueAtTime(time, params.erodeSizeX, params.erodeSizeY);
+            params.erodeSize = 0.;
+            params.erodeBlur = _erodeBlur->getValueAtTime(time);
+            params.erodeQuality = _erodeQuality->getValueAtTime(time);
+            assert(!_size && !_uniform);
+            params.sizex = std::abs(params.erodeSizeX);
+            params.sizey = std::abs(params.erodeSizeY);
+            assert(!_edgeExtendPremult && !_edgeExtendSize);
+            params.edgeExtendPremult = false;
+            params.edgeExtendUnpremult = false;
+        } else if (_blurPlugin == eBlurPluginErodeBlur) {
+            params.erodeSize = _erodeSize->getValueAtTime(time);
+            params.erodeBlur = _erodeBlur->getValueAtTime(time);
+            assert(!_size && !_uniform);
+            // version 4: the triangle filter width
+            params.sizey = params.sizex = 2. * std::abs(params.erodeSize);
+            assert(!_edgeExtendPremult && !_edgeExtendSize);
+            params.edgeExtendPremult = false;
+            params.edgeExtendUnpremult = false;
+        } else if (_blurPlugin == eBlurPluginEdgeDetect) {
+            assert(!_erodeSize && !_erodeBlur);
+            params.erodeSize = _edgeDetectErode->getValueAtTime(time);
+            params.erodeBlur = 0.;
+        } else {
+            assert(_blurPlugin == eBlurPluginBlur ||
+                   _blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginBloom ||
+                   _blurPlugin == eBlurPluginEdgeExtend);
+            assert(!_erodeSize && !_erodeBlur);
+            params.erodeSize = 0.;
+            params.erodeBlur = 0.;
+        }
+        if (_blurPlugin == eBlurPluginEdgeExtend) {
+            params.edgeExtendPremult = _edgeExtendPremult->getValueAtTime(time);
+            params.edgeExtendSize = (std::max)( 0., _edgeExtendSize->getValueAtTime(time) );
+            params.edgeExtendUnpremult = _edgeExtendUnpremult->getValueAtTime(time);
+            params.count = (std::max)( 1, _edgeExtendCount->getValueAtTime(time) );
+        } else {
+            assert(_blurPlugin == eBlurPluginBlur ||
+                   _blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginBloom ||
+                   _blurPlugin == eBlurPluginErodeBlur ||
+                   _blurPlugin == eBlurPluginEdgeDetect);
+            assert(!_edgeExtendPremult && !_edgeExtendSize);
+            params.edgeExtendPremult = false;
+            params.edgeExtendSize = 0.;
+            params.edgeExtendUnpremult = false;
+        }
+
+        if (_blurPlugin == eBlurPluginEdgeExtend) {
+            params.sizey = params.sizex = params.edgeExtendSize; // used for RoD/RoI
+        } else if (_blurPlugin == eBlurPluginEdgeDetect) {
+            params.sizey = params.sizex = _edgeDetectBlur->getValueAtTime(time);
+        } else if (_blurPlugin != eBlurPluginErodeBlur) {
+            assert(_blurPlugin == eBlurPluginBlur ||
+                   _blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginBloom);
+
+            _size->getValueAtTime(time, params.sizex, params.sizey);
+            bool uniform = _uniform->getValueAtTime(time);
+            if (uniform) {
+                params.sizey = params.sizex;
+            }
+        }
+        // a PAR that is not > 0 (or a disconnected Source) is 1
+        params.par = Coords::parOrOne( (_srcClip && _srcClip->isConnected()) ? _srcClip->getPixelAspectRatio() : 0. );
+        params.sizex /= params.par;
+        if (_blurPlugin == eBlurPluginBlur) {
+            params.orderX = (std::max)( 0, _orderX->getValueAtTime(time) );
+            params.orderY = (std::max)( 0, _orderY->getValueAtTime(time) );
+        } else {
+            assert(_blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginBloom ||
+                   _blurPlugin == eBlurPluginErodeBlur ||
+                   _blurPlugin == eBlurPluginEdgeExtend ||
+                   _blurPlugin == eBlurPluginEdgeDetect);
+            assert(!_orderX && !_orderY);
+            params.orderX = params.orderY = 0;
+        }
+
+        if (_blurPlugin == eBlurPluginBloom) {
+            params.bloomRatio = _bloomRatio->getValueAtTime(time);
+            params.count = (std::max)( 1, _bloomCount->getValueAtTime(time) );
+            if (params.bloomRatio <= 1.) {
+                params.count = 1;
+            }
+            if (params.count == 1) {
+                params.bloomRatio = 1.;
+            }
+        } else if (_blurPlugin == eBlurPluginEdgeExtend) {
+            assert(!_bloomRatio && !_bloomCount);
+            params.bloomRatio = 1.;
+            //params.count = ; // defined above
+        } else {
+            assert(_blurPlugin == eBlurPluginBlur ||
+                   _blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginErodeBlur ||
+                   _blurPlugin == eBlurPluginEdgeDetect);
+            assert(!_bloomRatio && !_bloomCount);
+            params.bloomRatio = 1.;
+            params.count = 1;
+        }
+        if (_blurPlugin == eBlurPluginChromaBlur) {
+            // here and below, a value that is not an option (a corrupt project, a buggy host) is the default of
+            // the version, and fails the render (#499)
+            const auto colorspace = ofxsChoiceToEnum(_colorspace->getValueAtTime(time), eColorspaceACESAP1);
+            params.colorspace = colorspace.value_or(eColorspaceRec709);
+            if (!colorspace) {
+                params.unknownChoice = "Unknown colorspace";
+            }
+        } else {
+            assert(_blurPlugin == eBlurPluginBlur ||
+                   _blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginBloom ||
+                   _blurPlugin == eBlurPluginErodeBlur ||
+                   _blurPlugin == eBlurPluginEdgeExtend ||
+                   _blurPlugin == eBlurPluginEdgeDetect);
+            params.colorspace = eColorspaceRec709;
+        }
+        if (_blurPlugin == eBlurPluginBlur ||
+            _blurPlugin == eBlurPluginBloom) {
+            params.boundary_i = _boundary->getValueAtTime(time);
+        } else if (_blurPlugin == eBlurPluginErodeBlur) {
+            assert(!_boundary);
+            params.boundary_i = _erodeBlurGaussian ? 1 : 0; // version 5: nearest; version 4: black
+        } else {
+            assert(_blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginEdgeExtend ||
+                   _blurPlugin == eBlurPluginEdgeDetect);
+            assert(!_boundary);
+            params.boundary_i = 1; // nearest
+        }
+        if (_blurPlugin == eBlurPluginEdgeDetect) {
+            const auto edgeDetectFilter = ofxsChoiceToEnum(_edgeDetectFilter->getValueAtTime(time), eEdgeDetectFilterPrewitt);
+            params.edgeDetectFilter = edgeDetectFilter.value_or(_edgeDetectV5 ? kParamEdgeDetectFilterDefault : kParamEdgeDetectFilterDefaultV4);
+            if (!edgeDetectFilter) {
+                params.unknownChoice = "Unknown filter";
+            }
+            // set params.orderX, orderY, filter for RoD computation
+            assert(!_orderX && !_orderY);
+            params.orderX = params.orderY = 1;
+            assert(!_filter);
+            switch (params.edgeDetectFilter) {
+                case eEdgeDetectFilterSimple:
+                case eEdgeDetectFilterSobel:
+                case eEdgeDetectFilterRotationInvariant:
+                case eEdgeDetectFilterPrewitt:
+                    params.filter = eFilterGaussian;
+                    break;
+                case eEdgeDetectFilterQuasiGaussian:
+                    params.filter = eFilterQuasiGaussian;
+                    break;
+                case eEdgeDetectFilterGaussian:
+                    params.filter = eFilterGaussian;
+                    break;
+                case eEdgeDetectFilterBox:
+                    params.filter = eFilterBox;
+                    break;
+                case eEdgeDetectFilterTriangle:
+                    params.filter = eFilterTriangle;
+                    break;
+                case eEdgeDetectFilterQuadratic:
+                    params.filter = eFilterQuadratic;
+                    break;
+            }
+        } else if (_blurPlugin == eBlurPluginErodeBlur) {
+            assert(!_filter);
+            params.filter = _erodeBlurGaussian ? eFilterGaussianFIR : eFilterTriangle;
+            assert(!_edgeDetectFilter && !_edgeDetectMultiChannel);
+            params.edgeDetectFilter = eEdgeDetectFilterSimple;
+        } else {
+            assert(_blurPlugin == eBlurPluginBlur ||
+                   _blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginBloom ||
+                   _blurPlugin == eBlurPluginEdgeExtend);
+
+            const auto filter = ofxsChoiceToEnum(_filter->getValueAtTime(time), _lastFilter);
+            params.filter = filter.value_or(kParamFilterDefault);
+            if (!filter) {
+                params.unknownChoice = "Unknown filter";
+            }
+            assert(!_edgeDetectFilter && !_edgeDetectMultiChannel);
+            params.edgeDetectFilter = eEdgeDetectFilterSimple;
+            params.edgeDetectMultiChannel = eEdgeDetectMultiChannelSeparate;
+        }
+        if (_blurPlugin == eBlurPluginBlur ||
+            _blurPlugin == eBlurPluginBloom ||
+            _blurPlugin == eBlurPluginErodeBlur ||
+            _blurPlugin == eBlurPluginEdgeExtend ||
+            _blurPlugin == eBlurPluginEdgeDetect) {
+            params.expandRoD = _expandRoD->getValueAtTime(time);
+        } else {
+            assert(_blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur);
+            params.expandRoD = false;
+        }
+        if (_blurPlugin == eBlurPluginEdgeDetect) {
+            const auto multiChannel = ofxsChoiceToEnum(_edgeDetectMultiChannel->getValueAtTime(time),
+                                                       _edgeDetectV5 ? eEdgeDetectMultiChannelSum : eEdgeDetectMultiChannelTensor);
+            params.edgeDetectMultiChannel = multiChannel.value_or(_edgeDetectV5 ? kParamEdgeDetectMultiChannelDefault :
+                                                                  kParamEdgeDetectMultiChannelDefaultV4);
+            if (!multiChannel) {
+                params.unknownChoice = "Unknown multichannel operation";
+            }
+            // _edgeDetectErode already used as params.erodeSize
+            // _edgeDetectBlur already used for params.sizex/y
+            params.edgeDetectNMS = _edgeDetectNMS->getValueAtTime(time);
+            params.edgeDetectThreshold = _edgeDetectThreshold->getValueAtTime(time);
+            const std::optional<EdgeDetectOutputEnum> edgeDetectOutput =
+                _edgeDetectOutput ? ofxsChoiceToEnum(_edgeDetectOutput->getValueAtTime(time), eEdgeDetectOutputAlpha) :
+                std::optional<EdgeDetectOutputEnum>(eEdgeDetectOutputProcessed);
+            if (!edgeDetectOutput) {
+                params.unknownChoice = "Unknown output";
+            }
+            params.edgeDetectOutputAlpha = (edgeDetectOutput.value_or(eEdgeDetectOutputAlpha) == eEdgeDetectOutputAlpha);
+            params.edgeDetectAlphaIsInput = !_processA || _processA->getValueAtTime(time);
+            // version 4 always normalizes the Sobel and Prewitt kernels
+            params.edgeDetectNormalize = !_edgeDetectNormalize || _edgeDetectNormalize->getValueAtTime(time);
+            if (params.edgeDetectOutputAlpha) {
+                // the colours are kept (as they are outside the source RoD), and the matte is 0
+                // outside the source RoD: no expansion
+                params.expandRoD = false;
+            }
+        } else {
+            assert(_blurPlugin == eBlurPluginBlur ||
+                   _blurPlugin == eBlurPluginLaplacian ||
+                   _blurPlugin == eBlurPluginSharpen ||
+                   _blurPlugin == eBlurPluginSoften ||
+                   _blurPlugin == eBlurPluginChromaBlur ||
+                   _blurPlugin == eBlurPluginBloom ||
+                   _blurPlugin == eBlurPluginErodeBlur ||
+                   _blurPlugin == eBlurPluginEdgeExtend);
+            params.edgeDetectMultiChannel = eEdgeDetectMultiChannelSeparate;
+            params.edgeDetectNMS = false;
+            params.edgeDetectThreshold = 0.;
+            params.edgeDetectOutputAlpha = false;
+            params.edgeDetectAlphaIsInput = false;
+            params.edgeDetectNormalize = false;
+        }
+
+        params.cropToFormat = _cropToFormat ? _cropToFormat->getValueAtTime(time) : false;
+        params.alphaThreshold = _alphaThreshold ? _alphaThreshold->getValueAtTime(time) : 0.;
+    }
+
+    bool getRegionOfDefinition(const OfxRectI& srcRoD,
+                               const OfxPointD& renderScale,
+                               const CImgBlurParams& params,
+                               OfxRectI* dstRoD) OVERRIDE FINAL
+    {
+        const OfxPointD blurSize = blurSizes(params, renderScale);
+        double sx = blurSize.x;
+        double sy = blurSize.y;
+
+        bool retval = false;
+
+        if (_blurPlugin == eBlurPluginBloom) {
+            // size of the largest blur kernel
+            double scale = ipow( params.bloomRatio, (params.count - 1) );
+            sx *= scale;
+            sy *= scale;
+        }
+        *dstRoD = srcRoD;
+        if ( _erodeBlurGaussian && params.expandRoD && !Coords::rectIsEmpty(srcRoD) ) {
+            if ( !(sx > 0.) && !(sy > 0.) ) {
+                return false; // identity
+            }
+            cimgPadRect(*dstRoD, erodeBlurMargin(sx, params), erodeBlurMargin(sy, params), dstRoD);
+            retval = true;
+        } else if ( params.expandRoD && !Coords::rectIsEmpty(srcRoD) ) {
+            if ( filterIsGaussian(params.filter) ) {
+                if ( gaussianIsNoOp(params.filter, sx, params.orderX, sy, params.orderY, 1.) ) {
+                    return false; // identity
+                }
+                int delta_pixX = (std::max)( 3, (int)std::ceil(sx * 1.5) );
+                int delta_pixY = (std::max)( 3, (int)std::ceil(sy * 1.5) );
+                cimgPadRect(*dstRoD, delta_pixX + params.orderX, delta_pixY + params.orderY, dstRoD);
+            } else if ( (params.filter == eFilterBox) || (params.filter == eFilterTriangle) || (params.filter == eFilterQuadratic) ) {
+                if ( (sx <= 1) && (sy <= 1) && (params.orderX == 0) && (params.orderY == 0) ) {
+                    return false; // identity
+                }
+                int iter = ( params.filter == eFilterBox ? 1 :
+                             (params.filter == eFilterTriangle ? 2 : 3) );
+                int delta_pixX = iter * (int)std::ceil( (sx - 1) / 2 );
+                int delta_pixY = iter * (int)std::ceil( (sy - 1) / 2 );
+                cimgPadRect(*dstRoD, delta_pixX + (params.orderX > 0), delta_pixY + (params.orderY > 0), dstRoD);
+            } else {
+                assert(false);
+            }
+
+            retval = true;
+        }
+#ifdef OFX_EXTENSIONS_NATRON
+        if ( params.cropToFormat ) {
+            // crop to format works by clamping the output rod to the format wherever the input rod was inside the format
+            // this avoids unwanted crops (cropToFormat is checked by default)
+            OfxRectI srcFormat;
+            _srcClip->getFormat(srcFormat);
+            OfxRectI srcFormatEnclosing;
+            srcFormatEnclosing.x1 = static_cast<int>( std::floor(srcFormat.x1 * renderScale.x) );
+            srcFormatEnclosing.x2 = static_cast<int>( std::ceil(srcFormat.x2 * renderScale.x) );
+            srcFormatEnclosing.y1 = static_cast<int>( std::floor(srcFormat.y1 * renderScale.y) );
+            srcFormatEnclosing.y2 = static_cast<int>( std::ceil(srcFormat.y2 * renderScale.y) );
+            srcFormat.x1 = static_cast<int>( std::ceil(srcFormat.x1 * renderScale.x) );
+            srcFormat.x2 = static_cast<int>( std::floor(srcFormat.x2 * renderScale.x) );
+            srcFormat.y1 = static_cast<int>( std::ceil(srcFormat.y1 * renderScale.y) );
+            srcFormat.y2 = static_cast<int>( std::floor(srcFormat.y2 * renderScale.y) );
+            if ( !Coords::rectIsEmpty(srcFormat) ) {
+                if (dstRoD->x1 < srcFormat.x1 && srcRoD.x1 >= srcFormatEnclosing.x1) {
+                    dstRoD->x1 = srcFormat.x1;
+                    retval = true;
+                }
+                if (dstRoD->x2 > srcFormat.x2 && srcRoD.x2 <= srcFormatEnclosing.x2) {
+                    dstRoD->x2 = srcFormat.x2;
+                    retval = true;
+                }
+                if (dstRoD->y1 < srcFormat.y1 && srcRoD.y1 >= srcFormatEnclosing.y1) {
+                    dstRoD->y1 = srcFormat.y1;
+                    retval = true;
+                }
+                if (dstRoD->y2 > srcFormat.y2 && srcRoD.y2 <= srcFormatEnclosing.y2) {
+                    dstRoD->y2 = srcFormat.y2;
+                    retval = true;
+                }
+            }
+        }
+#endif
+
+        return retval;
+    }
+
+    // compute the roi required to compute rect, given params. This roi is then intersected with the image rod.
+    // only called if mix != 0.
+    virtual void getRoI(const OfxRectI& rect,
+                        const OfxPointD& renderScale,
+                        const CImgBlurParams& params,
+                        OfxRectI* roi) OVERRIDE FINAL
+    {
+        const OfxPointD blurSize = blurSizes(params, renderScale);
+        double sx = blurSize.x;
+        double sy = blurSize.y;
+
+        if (_erodeBlurGaussian) {
+            cimgPadRect(rect, erodeBlurMargin(sx, params), erodeBlurMargin(sy, params), roi);
+
+            return;
+        }
+        if (_blurPlugin == eBlurPluginBloom) {
+            // size of the largest blur kernel
+            // note: for eBlurPluginEdgeExtend, the largest kernel is the first one
+            double scale = ipow( params.bloomRatio, (params.count - 1) );
+            sx *= scale;
+            sy *= scale;
+        }
+        if ( filterIsGaussian(params.filter) ) {
+            if ( gaussianIsNoOp(params.filter, sx, params.orderX, sy, params.orderY, 1.) ) {
+                *roi = rect;
+
+                return;
+            }
+
+            int delta_pixX = (std::max)( 3, (int)std::ceil(sx * 1.5) );
+            int delta_pixY = (std::max)( 3, (int)std::ceil(sy * 1.5) );
+            cimgPadRect(rect, delta_pixX + params.orderX, delta_pixY + params.orderY, roi);
+        } else if ( (params.filter == eFilterBox) || (params.filter == eFilterTriangle) || (params.filter == eFilterQuadratic) ) {
+            int iter = ( params.filter == eFilterBox ? 1 :
+                         (params.filter == eFilterTriangle ? 2 : 3) );
+            int delta_pixX = iter * static_cast<int>(std::floor( (sx - 1) / 2 ) + 1);
+            int delta_pixY = iter * static_cast<int>(std::floor( (sy - 1) / 2 ) + 1);
+            cimgPadRect(rect, delta_pixX + (params.orderX > 0), delta_pixY + (params.orderY > 0), roi);
+        } else {
+            assert(false);
+        }
+        if (_blurPlugin == eBlurPluginEdgeDetect) {
+            // EdgeDetect applies an erosion/dilation and non-maxima suppression after edge detection
+            // (orderX = orderY = 1, so we did not return early above)
+            const int nms = params.edgeDetectNMS ? 1 : 0;
+            const int erodeX = (int)std::floor(std::abs(params.erodeSize) / params.par * renderScale.x) + nms;
+            const int erodeY = (int)std::floor(std::abs(params.erodeSize) * renderScale.y) + nms;
+            cimgPadRect(*roi, erodeX, erodeY, roi);
+        }
+    }
+
+    virtual void render(const RenderArguments &args,
+                        const CImgBlurParams& params,
+                        int x1,
+                        int y1,
+                        cimg_library::CImg<cimgpix_t>& /*mask*/,
+                        cimg_library::CImg<cimgpix_t>& cimg,
+                        int alphaChannel) OVERRIDE FINAL
+    {
+        //printf("blur render %g %dx%d+%d+%d (%dx%d)\n", args.time, args.renderWindow.x2-args.renderWindow.x1, args.renderWindow.y2-args.renderWindow.y1, args.renderWindow.x1, args.renderWindow.y1, cimg.width(), cimg.height());
+
+        if (params.unknownChoice) {
+            setPersistentMessage(Message::eMessageError, "", params.unknownChoice);
+            throwSuiteStatusException(kOfxStatFailed);
+        }
+        // eBlurPluginEdgeExtend only works on RGBA
+        assert( !(_blurPlugin == eBlurPluginEdgeExtend && cimg.spectrum() != 4) );
+
+        if (_blurPlugin == eBlurPluginEdgeDetect) {
+            // EdgeDetect has its own render function
+            return renderEdgeDetect(args, params, cimg, alphaChannel);
+        }
+       // PROCESSING.
+        // This is the only place where the actual processing takes place
+        const OfxPointD blurSize = blurSizes(params, args.renderScale);
+        double sx = blurSize.x;
+        double sy = blurSize.y;
+        double sxBase = sx;
+        double syBase = sy;
+        if (_blurPlugin == eBlurPluginEdgeExtend) {
+            // compute first size and the size ratio
+            // if we smooth with kernels s, 2s, 3s, 4s, 5s … ns, where n is the number of slices
+            //    the resulting variance is s^2*(1+2^2 + 3^2 + 4^2 + … + n^2) = s^2(n*(n+1)*(n+0.5)/3)
+            //    the resulting sigma is thus: s * sqrt(n*(n+1)*(n+0.5)/3) = s_total
+            //    so s = s_total/sqrt(n*(n+1)*(n+0.5)/3)
+            //    for example, for 10 slices, s = s_total/19.62141687
+            const int n = params.count;
+            double sRatio = 1. / std::sqrt(n*(n+1)*(n+0.5)/3);
+            sxBase = sx * sRatio; // sx is the total size (see getValuesAtTime())
+            syBase = sy * sRatio;
+        }
+        double t0 = 0.;
+        double t1 = 0.;
+        if (_erodeBlurGaussian) {
+            const ErodeBlurGeometry g = erodeGeometry(params, args.renderScale);
+            if (g.rx > 0.) { // else size 0: the render returns before the remap (an identity)
+                const ErodeBlurThresholds t = erodeBlurThresholds(std::sqrt(g.rx * g.ry), params.erodeBlur, g.erode);
+                t0 = t.t0;
+                t1 = t.t1;
+            }
+        } else if (_blurPlugin == eBlurPluginErodeBlur) {
+            //t0 = blurredStep( 2 * std::abs(params.erodeSize), (params.erodeSize * ((params.erodeSize > 0) ? (1 - params.erodeBlur) : 1) - 0.5) );
+            t0 = blurredStep( 2 * std::abs(params.erodeSize), (params.erodeSize - 0.5) * ((params.erodeSize > 0) ? (1 - params.erodeBlur) : 1) );
+            //t1 = blurredStep( 2 * std::abs(params.erodeSize), (params.erodeSize * ((params.erodeSize < 0) ? (1 - params.erodeBlur) : 1) + 0.5) );
+            t1 = blurredStep( 2 * std::abs(params.erodeSize), (params.erodeSize + 0.5) * ((params.erodeSize < 0) ? (1 - params.erodeBlur) : 1) );
+        }
+        //std::cout << "renderScale=" << args.renderScale.x << ',' << args.renderScale.y << std::endl;
+        //std::cout << "renderWindow=" << args.renderWindow.x1 << ',' << args.renderWindow.y1 << ',' << args.renderWindow.x2 << ',' << args.renderWindow.y2 << std::endl;
+        //std::cout << "cimg=" << cimg.width() << ',' << cimg.height() << std::endl;
+        if (_blurPlugin == eBlurPluginEdgeExtend && params.edgeExtendPremult) {
+            premult(cimg);
+        }
+        CImg<cimgpix_t> cimg0;
+        CImg<cimgpix_t> cimg1;
+        if (_blurPlugin == eBlurPluginLaplacian || _blurPlugin == eBlurPluginSharpen || _blurPlugin == eBlurPluginSoften) {
+            cimg0 = cimg;
+        } else if (_blurPlugin == eBlurPluginChromaBlur) {
+            // ChromaBlur only supports RGBA and RGBA, and components cannot be remapped
+            assert(cimg.spectrum() >= 3);
+            // allocate chrominance image
+            cimg0.resize(cimg.width(), cimg.height(), cimg.depth(), 2);
+            // we use the CIE xyZ colorspace to separate luminance from chrominance
+            // chrominance (x+y) goes into cimg0, luminance goes into first channel of cimg
+            cimgpix_t *pr = &cimg(0, 0, 0, 0);
+            const cimgpix_t *pg = &cimg(0, 0, 0, 1);
+            const cimgpix_t *pb = &cimg(0, 0, 0, 2);
+            cimgpix_t *px = &cimg0(0, 0, 0, 0), *py = &cimg0(0, 0, 0, 1);
+            switch (params.colorspace) {
+                case eColorspaceRec709: {
+                    for (std::size_t N = static_cast<std::size_t>( cimg.width() ) * cimg.height() * cimg.depth(); N; --N) {
+                        float X, Y, Z;
+                        Color::rgb709_to_xyz(*pr, *pg, *pb, &X, &Y, &Z);
+                        float XYZ = X + Y + Z;
+                        float invXYZ = XYZ <= 0 ? 0.f : (1.f / XYZ);
+                        *px = X * invXYZ;
+                        *pr = Y;
+                        *py = Y * invXYZ;
+                        ++pr;
+                        ++pg;
+                        ++pb;
+                        ++px;
+                        ++py;
+                    }
+                    break;
+                }
+                case eColorspaceRec2020: {
+                    for (std::size_t N = static_cast<std::size_t>( cimg.width() ) * cimg.height() * cimg.depth(); N; --N) {
+                        float X, Y, Z;
+                        Color::rgb2020_to_xyz(*pr, *pg, *pb, &X, &Y, &Z);
+                        float XYZ = X + Y + Z;
+                        float invXYZ = XYZ <= 0 ? 0.f : (1.f / XYZ);
+                        *px = X * invXYZ;
+                        *pr = Y;
+                        *py = Y * invXYZ;
+                        ++pr;
+                        ++pg;
+                        ++pb;
+                        ++px;
+                        ++py;
+                    }
+                    break;
+                }
+                case eColorspaceACESAP0: {
+                    for (std::size_t N = static_cast<std::size_t>( cimg.width() ) * cimg.height() * cimg.depth(); N; --N) {
+                        float X, Y, Z;
+                        Color::rgbACESAP0_to_xyz(*pr, *pg, *pb, &X, &Y, &Z);
+                        float XYZ = X + Y + Z;
+                        float invXYZ = XYZ <= 0 ? 0.f : (1.f / XYZ);
+                        *px = X * invXYZ;
+                        *pr = Y;
+                        *py = Y * invXYZ;
+                        ++pr;
+                        ++pg;
+                        ++pb;
+                        ++px;
+                        ++py;
+                    }
+                    break;
+                }
+                case eColorspaceACESAP1: {
+                    for (std::size_t N = static_cast<std::size_t>( cimg.width() ) * cimg.height() * cimg.depth(); N; --N) {
+                        float X, Y, Z;
+                        Color::rgbACESAP1_to_xyz(*pr, *pg, *pb, &X, &Y, &Z);
+                        float XYZ = X + Y + Z;
+                        float invXYZ = XYZ <= 0 ? 0.f : (1.f / XYZ);
+                        *px = X * invXYZ;
+                        *pr = Y;
+                        *py = Y * invXYZ;
+                        ++pr;
+                        ++pg;
+                        ++pb;
+                        ++px;
+                        ++py;
+                    }
+                    break;
+                }
+            }
+        } else if (_blurPlugin == eBlurPluginBloom) {
+            // allocate a zero-valued result image to store the sum (eBlurPluginBloom)
+            cimg1.assign(cimg.width(), cimg.height(), cimg.depth(), cimg.spectrum(), 0.);
+        }
+
+        // the loop is used only for eBlurPluginBloom and eBlurPluginEdgeExtend, other filters only do one iteration
+        for (int i = 0; i < params.count; ++i) {
+            if ( abort() ) { return; }
+            if (_blurPlugin == eBlurPluginBloom ||
+                _blurPlugin == eBlurPluginEdgeExtend) {
+                // copy original image (bloom) or previous image (edgeextend)
+                cimg0 = cimg;
+            }
+            if (_blurPlugin == eBlurPluginEdgeExtend) {
+                // compute blur size
+                sx = sxBase * (i+1);
+                sy = syBase * (i+1);
+            }
+            cimg_library::CImg<cimgpix_t>& cimg_blur = (_blurPlugin == eBlurPluginChromaBlur ||
+                                                        _blurPlugin == eBlurPluginBloom ||
+                                                        _blurPlugin == eBlurPluginEdgeExtend) ? cimg0 : cimg;
+            double scale = 1.;
+            if (_blurPlugin == eBlurPluginBloom) {
+                scale = ipow(params.bloomRatio, i);
+            }
+
+            const BlurResult blurred = _erodeBlurGaussian ?
+                                       erodeBlur(args, params, sx, sy, x1, y1, cimg_blur) :
+                                       blur(params.filter,
+                                sx, params.orderX,
+                                sy, params.orderY,
+                                scale, (bool)params.boundary_i,
+                                cimg_blur);
+            // df(a*x)/dx = a*f'(a*x) (fixes https://github.com/NatronGitHub/Natron/issues/496)
+            if ( (params.orderX > 0 && args.renderScale.x != 1) ||
+                 (params.orderY > 0 && args.renderScale.y != 1) ) {
+                double scale = 1.;
+                if (params.orderX > 0) {
+                    scale *= args.renderScale.x;
+                    if (params.orderX > 1) {
+                        scale *= args.renderScale.x;
+                    }
+                }
+                if (params.orderY > 0) {
+                    scale *= args.renderScale.y;
+                    if (params.orderY > 1) {
+                        scale *= args.renderScale.y;
+                    }
+                }
+                cimg_blur *= scale;
+            }
+
+            if (blurred == BlurResult::eAborted) {
+                return;
+            }
+            if (blurred == BlurResult::eSkipped) { // never for Bloom, EdgeExtend and Laplacian (blurIsSkipped)
+                return;
+            }
+
+            if (_blurPlugin == eBlurPluginBloom) {
+                // accumulate result
+                cimg1 += cimg0;
+            }
+            if (_blurPlugin == eBlurPluginEdgeExtend) {
+                // merge blurred image over the result
+                // cimg (previous result) over cimg0 (blurred) -> cimg
+                mergeOver(cimg, cimg0, cimg);
+            }
+        }
+
+        if (_blurPlugin == eBlurPluginLaplacian) {
+            cimg *= -1;
+            cimg += cimg0;
+        } else if (_sharpenSoftenMinMax) { // Sharpen and Soften version 5
+            // version 5: image + amount * (the difference between the image and its blurred version, with its
+            // magnitude reduced by the Minimum and clamped to the Maximum)
+            const cimgpix_t* src = cimg0.data();
+            cimg_for(cimg, ptr, cimgpix_t) {
+                const double a = *src++;
+                *ptr = static_cast<cimgpix_t>( a + params.sharpenSoftenAmount *
+                                               sharpenSoftenDelta(a - *ptr, params.sharpenSoftenMinimum, params.sharpenSoftenMaximum) );
+            }
+        } else if (_blurPlugin == eBlurPluginSharpen || _blurPlugin == eBlurPluginSoften) {
+            cimg *= -params.sharpenSoftenAmount;
+            cimg0 *= 1. + params.sharpenSoftenAmount;
+            cimg += cimg0;
+        } else if (_blurPlugin == eBlurPluginChromaBlur) {
+            // recombine luminance in cimg0 & chrominance in cimg to cimg
+            // chrominance (U+V) is in cimg0, luminance is in first channel of cimg
+            cimgpix_t *pr = &cimg(0, 0, 0, 0);
+            cimgpix_t *pg = &cimg(0, 0, 0, 1);
+            cimgpix_t *pb = &cimg(0, 0, 0, 2);
+            const cimgpix_t *px = &cimg0(0, 0, 0, 0);
+            const cimgpix_t *py = &cimg0(0, 0, 0, 1);
+            switch (params.colorspace) {
+                case eColorspaceRec709: {
+                    for (std::size_t N = static_cast<std::size_t>( cimg.width() ) * cimg.height() * cimg.depth(); N; --N) {
+                        float Y = *pr;
+                        float X, Z;
+                        xyYToXYZ(*px, *py, Y, &X, &Z);
+                        float r, g, b;
+                        Color::xyz_to_rgb709(X, Y, Z, &r, &g, &b);
+                        *pr = r;
+                        *pg = g;
+                        *pb = b;
+                        ++pr;
+                        ++pg;
+                        ++pb;
+                        ++px;
+                        ++py;
+                    }
+                    break;
+                }
+                case eColorspaceRec2020: {
+                    for (std::size_t N = static_cast<std::size_t>( cimg.width() ) * cimg.height() * cimg.depth(); N; --N) {
+                        float Y = *pr;
+                        float X, Z;
+                        xyYToXYZ(*px, *py, Y, &X, &Z);
+                        float r, g, b;
+                        Color::xyz_to_rgb2020(X, Y, Z, &r, &g, &b);
+                        *pr = r;
+                        *pg = g;
+                        *pb = b;
+                        ++pr;
+                        ++pg;
+                        ++pb;
+                        ++px;
+                        ++py;
+                    }
+                    break;
+                }
+                case eColorspaceACESAP0: {
+                    for (std::size_t N = static_cast<std::size_t>( cimg.width() ) * cimg.height() * cimg.depth(); N; --N) {
+                        float Y = *pr;
+                        float X, Z;
+                        xyYToXYZ(*px, *py, Y, &X, &Z);
+                        float r, g, b;
+                        Color::xyz_to_rgbACESAP0(X, Y, Z, &r, &g, &b);
+                        *pr = r;
+                        *pg = g;
+                        *pb = b;
+                        ++pr;
+                        ++pg;
+                        ++pb;
+                        ++px;
+                        ++py;
+                    }
+                    break;
+                }
+                case eColorspaceACESAP1: {
+                    for (std::size_t N = static_cast<std::size_t>( cimg.width() ) * cimg.height() * cimg.depth(); N; --N) {
+                        float Y = *pr;
+                        float X, Z;
+                        xyYToXYZ(*px, *py, Y, &X, &Z);
+                        float r, g, b;
+                        Color::xyz_to_rgbACESAP1(X, Y, Z, &r, &g, &b);
+                        *pr = r;
+                        *pg = g;
+                        *pb = b;
+                        ++pr;
+                        ++pg;
+                        ++pb;
+                        ++px;
+                        ++py;
+                    }
+                    break;
+                }
+            }
+        } else if (_blurPlugin == eBlurPluginBloom) {
+            cimg = cimg1 / params.count;
+        } else if (_blurPlugin == eBlurPluginErodeBlur) {
+            /*
+            The convolution of the step edge with the triangle filter of width s is:
+            x < -s: y = 0
+            x >= -s and x <= 0: y = 1/2 + x/s + x^2/(2*s^2)
+            x > 0 and x <= s: y = 1/2 + x/s - x^2/(2*s^2)
+            x > s: y = 1
+
+            ErodeBlur works by rescaling and claping the image blurred with a triangle filter of width 2*abs(erodeSize) using two threashold:
+             - the first threshold is the value of the blurred step edge at erodeSize - 0.5, which is mapped to 0
+             - the second threshold is the value of the blurred step edge at erodeSize + 0.5, which is mapped to 1
+             */
+            // version 5: if t1 <= t0 (a negative Blur), a step at t0 (also when t1 == t0).
+            // Version 4 (from 4.1, #497): if t1 == t0, a value equal to both is kept (it was 0/0, NaN), so
+            // that with t0 = t1 = 0 (a dilation) a black background stays black, and with t0 = t1 = 1 (an
+            // erosion) an opaque area stays opaque; the output is unchanged when t1 != t0.
+            const bool stepIfCrossed = _erodeBlurGaussian;
+            cimg_for(cimg, ptr, float) {
+                if (*ptr < t0) {
+                    *ptr = 0.f;
+                } else if (*ptr > t1 || (stepIfCrossed && t1 <= t0)) {
+                    *ptr = 1.f;
+                } else if (t1 != t0) {
+                    *ptr = static_cast<float>((*ptr - t0) / (t1 - t0));
+                } // else version 4 with *ptr == t0 == t1: unchanged
+            }
+        }
+        if ( thresholdsAlpha(params, alphaChannel != -1) ) {
+            cimg_forXY(cimg, x, y) {
+                float& alpha = cimg(x, y, 0, alphaChannel);
+                if (alpha < params.alphaThreshold) {
+                    alpha = 0.f;
+                }
+            }
+        }
+        if (_blurPlugin == eBlurPluginEdgeExtend && params.edgeExtendUnpremult) {
+            unpremult(cimg);
+        }
+    } // render
+
+    // true if render() zeroes the alpha values below the Alpha Threshold
+    static bool thresholdsAlpha(const CImgBlurParams& params,
+                                bool hasAlphaChannel)
+    {
+        return params.alphaThreshold > 0. && hasAlphaChannel;
+    }
+
+    virtual bool isIdentity(const IsIdentityArguments &args,
+                            const CImgBlurParams& params) OVERRIDE FINAL
+    {
+        if (_blurPlugin == eBlurPluginLaplacian) {
+            return false;
+        }
+        if ( _blurPlugin == eBlurPluginEdgeDetect && edgeDetectMatteIsNoOp(params) ) {
+            return true;
+        }
+        if (_blurPlugin == eBlurPluginEdgeExtend) {
+            // EdgeExtend merges the image over its blurred version Slices times, even when the blur
+            // does nothing (blur() is not skipped for EdgeExtend): where alpha is below 1, A over A
+            // is not A, so the render is not a copy at any size (issue #337). This keeps the output
+            // continuous when Size goes to 0 (on a flat area, the blur does nothing at any size).
+            return false;
+        }
+        if (_blurPlugin == eBlurPluginErodeBlur) {
+            // Version 4 remaps the values with its two thresholds and clamps them to [0,1], even when
+            // the blur does nothing (issue #324). Even with erodeSize = 0 (thresholds 0 and 1), the
+            // clamp changes the float images (the only depth supported) that are not in [0,1].
+            // Version 5 leaves the image unchanged at size 0 (render() returns before the remap), and
+            // always blurs otherwise (erodeBlurGeometry()).
+            return _erodeBlurGaussian && params.erodeSizeX == 0. && params.erodeSizeY == 0.;
+        }
+        // Sharpen and Soften: no change if the Amount is 0, or (version 5) if the Maximum is 0 (the reduced
+        // difference is then 0)
+        if ( (_blurPlugin == eBlurPluginSharpen || _blurPlugin == eBlurPluginSoften) &&
+             ( params.sharpenSoftenAmount == 0. || (_sharpenSoftenMinMax && params.sharpenSoftenMaximum == 0.) ) ) {
+            return true;
+        }
+        double sx, sy;
+        sx = args.renderScale.x * params.sizex;
+        sy = args.renderScale.y * params.sizey;
+
+        // Blur, Bloom: the Alpha Threshold changes the alpha even when the blur does not, unless
+        // render() returns before applying it, when blur() is skipped (issue #324)
+        // (render() processes all the channels when there is no Process A parameter)
+        const bool processA = !_processA || _processA->getValueAtTime(args.time);
+        if ( thresholdsAlpha( params, renderHasAlphaChannel(_srcClip ? _srcClip->getPixelComponentCount() : 0, processA) ) &&
+             !blurIsSkipped(params.filter, sx, params.orderX, sy, params.orderY, 1.) ) {
+            return false;
+        }
+
+        if (_blurPlugin == eBlurPluginBloom) {
+            // size of the largest blur kernel
+            double scale = ipow( params.bloomRatio, (params.count - 1) );
+            sx *= scale;
+            sy *= scale;
+        }
+        bool ret = false;
+        if ( filterIsGaussian(params.filter) ) {
+            // Note that before commit https://github.com/dtschump/CImg/commit/2e01be63
+            // the Gaussian filter still returned identity for size < 1.2 (nsigma < 0.5).
+            // Now it uses  the Deriche filter, which is a good approximation.
+            // Deriche works for size >= 0.24 (nsigma >= 0.1).
+            ret = gaussianIsNoOp(params.filter, sx, params.orderX, sy, params.orderY, 1.);
+        } else if ( (params.filter == eFilterBox) || (params.filter == eFilterTriangle) || (params.filter == eFilterQuadratic) ) {
+            ret = (sx <= 1 && sy <= 1 && params.orderX == 0 && params.orderY == 0);
+        } else {
+            assert(false);
+        }
+
+        return ret;
+    };
+
+    // 0: Black/Dirichlet, 1: Nearest/Neumann, 2: Repeat/Periodic
+    virtual int getBoundary(const CImgBlurParams& params)  OVERRIDE FINAL { return params.boundary_i; }
+
+    // EdgeDetect with the Alpha output writes the edge matte into alpha, even when A is not processed
+    virtual bool renderWritesAlpha(const CImgBlurParams& params) const OVERRIDE FINAL { return params.edgeDetectOutputAlpha; }
+
+    // EdgeDetect with the Alpha output does nothing if the image has no alpha channel (an RGB or XY
+    // image in the filter context, where it cannot get one), or if no channel is an input (an Alpha
+    // image without Process A)
+    bool edgeDetectMatteIsNoOp(const CImgBlurParams& params) const
+    {
+        if (!params.edgeDetectOutputAlpha || !_srcClip) {
+            return false;
+        }
+        const int nComponents = _srcClip->getPixelComponentCount();
+        if ( !renderHasAlphaChannel(nComponents, /*processA=*/ true) ) {
+            return true; // no alpha to write
+        }
+        if (nComponents == 1) {
+            // the only channel is alpha: an input only if processed
+            return !params.edgeDetectAlphaIsInput;
+        }
+        return false; // R, G, B: if none is processed, nor A, CImgFilterPluginHelper::isIdentity() says so
+    }
+
+    // EdgeDetect with the Alpha output: an RGB (or XY) input and the output are RGBA, so that the
+    // matte has an alpha channel to go to. In the filter context, the plug-in cannot change the
+    // Output components, which are those of Source, so it only does this in the general context,
+    // as CImgFilterPluginHelperBase::getClipPreferences().
+    virtual void getClipPreferences(ClipPreferencesSetter &clipPreferences) OVERRIDE FINAL
+    {
+        CImgFilterPluginHelper<CImgBlurParams, false>::getClipPreferences(clipPreferences);
+        if ( (_blurPlugin != eBlurPluginEdgeDetect) || !_edgeDetectOutput || !_srcClip || !_srcClip->isConnected() ||
+             (_edgeDetectOutput->getValue() != eEdgeDetectOutputAlpha) ) {
+            return;
+        }
+        PixelComponentEnum components = _srcClip->getPixelComponents();
+        if ( (getContext() == eContextGeneral) &&
+             ( (components == ePixelComponentRGB) || (components == ePixelComponentXY) ) ) {
+            components = ePixelComponentRGBA;
+            clipPreferences.setClipComponents(*_srcClip, components);
+            clipPreferences.setClipComponents(*_dstClip, components);
+        }
+        // the colours are not premultiplied by the edge matte (an RGB image in the filter context, or
+        // an Alpha image, gets no matte: see edgeDetectMatteIsNoOp())
+        if (components == ePixelComponentRGBA) {
+            clipPreferences.setOutputPremultiplication(eImageUnPreMultiplied);
+        }
+    }
+
+    // describe function for plugin factories
+    static void describe(ImageEffectDescriptor& desc, int majorVersion, int minorVersion, BlurPluginEnum blurPlugin = eBlurPluginBlur);
+
+    // describeInContext function for plugin factories
+    static void describeInContext(ImageEffectDescriptor& desc, ContextEnum context, int majorVersion, int minorVersion, BlurPluginEnum blurPlugin = eBlurPluginBlur);
+
+    // ErodeBlur version 5: the geometry at the render scale
+    static ErodeBlurGeometry erodeGeometry(const CImgBlurParams& params,
+                                           const OfxPointD& renderScale)
+    {
+        return erodeBlurGeometry(params.erodeSizeX * renderScale.x / params.par, params.erodeSizeY * renderScale.y);
+    }
+
+    // ErodeBlur version 5: the margin, in pixels, that the blur of size s with the Quality of params reads
+    // around a pixel (the reduced blur reads up to two reduced pixels more)
+    static int erodeBlurMargin(double s,
+                               const CImgBlurParams& params)
+    {
+        if ( !(s > 0.) ) {
+            return 0;
+        }
+        const double f = erodeBlurQualityFactor(s, params.erodeQuality);
+        const double margin = (std::max)( 3., std::ceil(s * 1.5) ) + ( (f > 1.) ? 2. * f + 1. : 0. );
+
+        // clamped, so that an absurd size cannot overflow the int conversion
+        return static_cast<int>( (std::min)(margin, static_cast<double>(kFirGaussianMaxRadius)) );
+    }
+
+    // the blur sizes in pixels at the render scale: those of the FIR Gaussian for ErodeBlur version 5
+    // (erodeBlurGeometry()), else the scaled sizes
+    OfxPointD blurSizes(const CImgBlurParams& params,
+                        const OfxPointD& renderScale) const
+    {
+        if (_erodeBlurGaussian) {
+            const ErodeBlurGeometry g = erodeGeometry(params, renderScale);
+
+            return {g.sx, g.sy};
+        }
+
+        return {renderScale.x * params.sizex, renderScale.y * params.sizey};
+    }
+
+    // true if blur() does not modify the image and returns BlurResult::eSkipped: a (quasi-)Gaussian blur with a
+    // tiny sigma, except for Bloom, EdgeExtend and Laplacian (render() then returns early, except for
+    // these). Used by blur() and isIdentity().
+    bool blurIsSkipped(FilterEnum filter,
+                       double sx, int orderX,
+                       double sy, int orderY,
+                       double scale) const
+    {
+        return (_blurPlugin != eBlurPluginBloom) && (_blurPlugin != eBlurPluginEdgeExtend) && (_blurPlugin != eBlurPluginLaplacian) &&
+               gaussianIsNoOp(filter, sx, orderX, sy, orderY, scale);
+    }
+
+    // true for a (quasi-)Gaussian filter with a sigma too small to blur (and no derivative). Used by
+    // blurIsSkipped() and isIdentity().
+    static bool gaussianIsNoOp(FilterEnum filter,
+                               double sx, int orderX,
+                               double sy, int orderY,
+                               double scale)
+    {
+        if ( !filterIsGaussian(filter) ) {
+            return false;
+        }
+        if (filter == eFilterGaussianFIR) {
+            return firGaussianRadius(sx * scale) == 0 && firGaussianRadius(sy * scale) == 0 && orderX == 0 && orderY == 0;
+        }
+        const float sigmax = static_cast<float>(sx * scale / 2.4);
+        const float sigmay = static_cast<float>(sy * scale / 2.4);
+
+        return (sigmax < 0.1) && (sigmay < 0.1) && (orderX == 0) && (orderY == 0);
+    }
+
+    // what blur() did
+    enum class BlurResult
+    {
+        eBlurred, // the image was filtered
+        eSkipped, // the filter does nothing at this size: the image is unchanged
+        eAborted, // the render was aborted: the image may be partly filtered
+    };
+
+    // ErodeBlur version 5: the blur of sizes sx and sy (in pixels) with the Quality (erodeBlurAxis()); x1, y1
+    // is the pixel position of the image origin
+    BlurResult erodeBlur(const RenderArguments &args,
+                         const CImgBlurParams& params,
+                         double sx,
+                         double sy,
+                         int x1,
+                         int y1,
+                         cimg_library::CImg<cimgpix_t>& img)
+    {
+        if ( !(sx > 0.) && !(sy > 0.) ) {
+            return BlurResult::eSkipped; // size 0
+        }
+        OfxRectI rod = {x1, y1, x1 + img.width(), y1 + img.height()};
+        if ( _srcClip && _srcClip->isConnected() ) {
+            Coords::toPixelEnclosing(_srcClip->getRegionOfDefinition(args.time), args.renderScale, _srcClip->getPixelAspectRatio(), &rod);
+        }
+        auto aborted = [this]() { return abort(); };
+        const bool done = erodeBlurAxis(img, sx, params.erodeQuality, Axis::eX, x1, rod.x1, rod.x2, aborted) &&
+                          erodeBlurAxis(img, sy, params.erodeQuality, Axis::eY, y1, rod.y1, rod.y2, aborted);
+
+        return done ? BlurResult::eBlurred : BlurResult::eAborted;
+    }
+
+    BlurResult blur(FilterEnum filter,
+              double sx, int orderX,
+              double sy, int orderY,
+              double scale, bool boundary,
+              cimg_library::CImg<cimgpix_t>& cimg_blur)
+    {
+        if ( blurIsSkipped(filter, sx, orderX, sy, orderY, scale) ) {
+            return BlurResult::eSkipped;
+        }
+        if (filter == eFilterGaussianFIR) {
+            auto aborted = [this]() { return abort(); };
+
+            const bool done = firGaussian(cimg_blur, sx * scale, orderX, Axis::eX, boundary, aborted) &&
+                              firGaussian(cimg_blur, sy * scale, orderY, Axis::eY, boundary, aborted);
+
+            return done ? BlurResult::eBlurred : BlurResult::eAborted;
+        }
+        if ( (filter == eFilterQuasiGaussian) || (filter == eFilterGaussian) ) {
+            float sigmax = (float)(sx * scale / 2.4);
+            float sigmay = (float)(sy * scale / 2.4);
+            // VanVliet filter was inexistent before 1.53, and buggy before CImg.h from
+            // 57ffb8393314e5102c00e5f9f8fa3dcace179608 Thu Dec 11 10:57:13 2014 +0100
+            if (filter == eFilterGaussian) {
+#             ifdef cimgblur_internal_vanvliet
+                vanvliet(cimg_blur, /*cimg_blur.vanvliet(*/ sigmax, orderX, 'x', boundary);
+                vanvliet(cimg_blur, /*cimg_blur.vanvliet(*/ sigmay, orderY, 'y', boundary);
+#             else
+                cimg_blur.vanvliet(sigmax, orderX, 'x', boundary);
+                if ( abort() ) { return BlurResult::eAborted; }
+                cimg_blur.vanvliet(sigmay, orderY, 'y', boundary);
+#             endif
+            } else {
+                cimg_blur.deriche(sigmax, orderX, 'x', boundary);
+                if ( abort() ) { return BlurResult::eAborted; }
+                cimg_blur.deriche(sigmay, orderY, 'y', boundary);
+            }
+
+            return BlurResult::eBlurred;
+        } else if ( (filter == eFilterBox) || (filter == eFilterTriangle) || (filter == eFilterQuadratic) ) {
+            int iter = ( filter == eFilterBox ? 1 :
+                        (filter == eFilterTriangle ? 2 : 3) );
+            // CImg::boxfilter has the following check:
+            // if (is_empty() || !boxsize || (boxsize<=1 && !order)) return *this;
+            // but we still want size <= 0 to compute derivatives.
+            if (orderX && sx <= 0.) {
+                sx = 1e-8 / scale; // make sure sx*scale << 1
+            }
+            if (orderY && sy <= 0.) {
+                sy = 1e-8 / scale; // make sure sx*scale << 1
+            }
+
+#         ifdef cimgblur_internal_boxfilter
+            boxfilter(cimg_blur, /*cimg_blur.boxfilter(*/ static_cast<float>(sx * scale), orderX, 'x', boundary, iter);
+            if ( abort() ) { return BlurResult::eAborted; }
+            boxfilter(cimg_blur, /*cimg_blur.boxfilter(*/ static_cast<float>(sy * scale), orderY, 'y', boundary, iter);
+#         else
+            cimg_blur.boxfilter(static_cast<float>(sx * scale), orderX, 'x', boundary, iter);
+            if ( abort() ) { return BlurResult::eAborted; }
+            cimg_blur.boxfilter(static_cast<float>(sy * scale), orderY, 'y', boundary, iter);
+#         endif
+
+            return BlurResult::eBlurred;
+        }
+        // not a FilterEnum value (the filter comes from a choice parameter): leave the image unchanged
+        assert(false);
+
+        return BlurResult::eSkipped;
+    }
+
+    // EdgeDetect: alphaChannel is the alpha channel of cimg, or -1
+    void renderEdgeDetect(const RenderArguments &args,
+                          const CImgBlurParams& params,
+                          cimg_library::CImg<cimgpix_t>& cimg,
+                          int alphaChannel)
+    {
+        if (!params.edgeDetectOutputAlpha) {
+            detectEdges(args, params, cimg, EdgeDetectResult::eChannels);
+
+            return;
+        }
+        if (alphaChannel < 0) {
+            // no alpha channel to write (an RGB image in the filter context): unchanged, an identity
+            // (edgeDetectMatteIsNoOp())
+            return;
+        }
+        // the alpha channel is the last one, after the processed R, G and B; it is an input only if
+        // it is processed
+        assert( alphaChannel == cimg.spectrum() - 1 );
+        const int nInputs = params.edgeDetectAlphaIsInput ? cimg.spectrum() : alphaChannel;
+        if (nInputs == 0) {
+            // no channel is processed (an Alpha image without Process A): unchanged, an identity
+            // (edgeDetectMatteIsNoOp())
+            return;
+        }
+        CImg<cimgpix_t> matte = cimg.get_channels(0, nInputs - 1);
+        detectEdges(args, params, matte, EdgeDetectResult::eMatte);
+        if ( abort() ) { return; }
+        assert(matte.spectrum() == 1 && matte.width() == cimg.width() && matte.height() == cimg.height());
+        cimg_forXY(matte, x, y) {
+            cimg(x, y, 0, alphaChannel) = matte(x, y);
+        }
+    }
+
+    // The gradient (gx, gy), flipped so that its largest component is positive: the sum of such
+    // gradients estimates the gradient direction of a multi-channel image (for the non-maxima
+    // suppression).
+    static std::pair<double, double> alignGradientSign(double gx,
+                                                       double gy)
+    {
+        if ( (std::abs(gx) > std::abs(gy)) ? (gx < 0) : (gy < 0) ) {
+            return std::make_pair(-gx, -gy);
+        }
+
+        return std::make_pair(gx, gy);
+    }
+
+    // The sum over the channels of the gradients at (x, y), each flipped by alignGradientSign() if
+    // align is true (versions < 5 of the RMS operation do not flip them).
+    static std::pair<double, double> gradientSum(const CImgList<cimgpix_t>& grad,
+                                                 int x,
+                                                 int y,
+                                                 bool align)
+    {
+        double gradx = 0.;
+        double grady = 0.;
+        cimg_forC(grad[0], c) {
+            std::pair<double, double> g(grad[0](x, y, 0, c), grad[1](x, y, 0, c));
+            if (align) {
+                g = alignGradientSign(g.first, g.second);
+            }
+            gradx += g.first;
+            grady += g.second;
+        }
+
+        return std::make_pair(gradx, grady);
+    }
+
+    // What detectEdges() leaves in its image
+    enum class EdgeDetectResult
+    {
+        eChannels, // the edges of each channel (Separate), or the combined edges in every channel
+        eMatte, // one channel: the combined edges (the sum of the per-channel magnitudes in Separate mode)
+    };
+
+    // The edges of cimg, in place. With EdgeDetectResult::eMatte, cimg must not be shared: it is
+    // replaced by a single channel.
+    void detectEdges(const RenderArguments &args,
+                     const CImgBlurParams& params,
+                     cimg_library::CImg<cimgpix_t>& cimg,
+                     EdgeDetectResult result)
+    {
+        // PROCESSING.
+        // This is the only place where the actual processing takes place
+        double sx = args.renderScale.x * params.sizex;
+        double sy = args.renderScale.y * params.sizey;
+        //std::cout << "renderScale=" << args.renderScale.x << ',' << args.renderScale.y << std::endl;
+        //std::cout << "renderWindow=" << args.renderWindow.x1 << ',' << args.renderWindow.y1 << ',' << args.renderWindow.x2 << ',' << args.renderWindow.y2 << std::endl;
+        //std::cout << "cimg=" << cimg.width() << ',' << cimg.height() << std::endl;
+        CImgList<cimgpix_t> grad;
+
+
+        if (params.edgeDetectFilter == eEdgeDetectFilterSimple ||
+            params.edgeDetectFilter == eEdgeDetectFilterSobel ||
+            params.edgeDetectFilter == eEdgeDetectFilterRotationInvariant ||
+            params.edgeDetectFilter == eEdgeDetectFilterPrewitt) {
+            /*
+            - -1 = Backward finite differences
+            - 0 = Centered finite differences
+            - 1 = Forward finite differences
+            - 2 = Using Sobel kernels
+            - 3 = Using rotation invariant kernels
+            - 4 = Using Deriche recusrsive filter.
+            - 5 = Using Van Vliet recusrsive filter.
+             */
+            int scheme = 0;
+            if (params.edgeDetectFilter == eEdgeDetectFilterSobel) {
+                scheme = 2;
+            }
+            if (params.edgeDetectFilter == eEdgeDetectFilterRotationInvariant) {
+                scheme = 3;
+            }
+            // blur cimg, then compute gradients
+            if (blur(params.filter, // should be box
+                     sx, 0,
+                     sy, 0,
+                     1., (bool)params.boundary_i,
+                     cimg) == BlurResult::eAborted) {
+                return;
+            }
+            if (params.edgeDetectFilter == eEdgeDetectFilterPrewitt) {
+                grad = prewittGradient(cimg, params.edgeDetectNormalize);
+            } else {
+                grad = cimg.get_gradient(0, scheme);
+            }
+            if (params.edgeDetectFilter == eEdgeDetectFilterSobel && params.edgeDetectNormalize) {
+                grad[0] /= 8;
+                grad[1] /= 8;
+            }
+            
+        } else {
+            // compute gradients
+            grad.assign(cimg, cimg);
+            // a skipped blur leaves the image unchanged (it never happens with a derivative)
+            if (blur(params.filter,
+                     sx, 1,
+                     sy, 0,
+                     1., (bool)params.boundary_i,
+                     grad[0]) == BlurResult::eAborted ||
+                blur(params.filter,
+                     sx, 0,
+                     sy, 1,
+                     1., (bool)params.boundary_i,
+                     grad[1]) == BlurResult::eAborted) {
+                return;
+            }
+        }
+
+        if ( abort() ) { return; }
+
+        // if blur > 0 normalize the gradients so that the response of a vertical step-edge is exactly 1
+        // for Gaussian and quasi-gaussian:
+        // if blurred, multiply by 2 * pi * sigma^2, with sigma = (sx * scale / 2.4)
+        // > int(x*exp(-x^2/(2*sigma^2))/(2*pi*sigma^4), x = 0 .. infinity);
+        //
+        // for Box, Triangle, and quadratic, derivatives are obtained using centered finite differences:
+        // (I(1) - I(-1))/2
+        // It can easily be shouwn that the derivative at 0 is the integral from 0 to 1 of the impulse response.
+        //
+        // for Box: if blurred, multiply by size
+        // > simplify(int(1/s, x = 0 .. 1));
+        //
+        // for Triangle: if blurred, multiply by (2*s^2)/ (2*s+1) =
+        // > simplify(int(1/s+x/(s*s), x = 0 .. 1));
+        //
+        // for Quadratic, multiply by (12*s^3)/(9*s^2-4)
+        // > simplify(int((-4*(x-1)^2+3*s^2)/(4*s^3), x = 0 .. 1));
+        switch (params.filter) {
+            case eFilterBox:
+                if (sx > 1.) {
+                    grad[0] *= sx;
+                }
+                if (sy > 1.) {
+                    grad[1] *= sy;
+                }
+                break;
+            case eFilterTriangle:
+                if (sx > 1.) {
+                    grad[0] *= 2*sx*sx / (2*sx+1);
+                }
+                if (sy > 1.) {
+                    grad[1] *= 2*sy*sy / (2*sy+1);
+                }
+               break;
+            case eFilterQuadratic:
+                if (sx > 1.) {
+                    grad[0] *= (12*sx*sx*sx)/(9*sx*sx-4);
+                }
+                if (sy > 1.) {
+                    grad[1] *= (12*sy*sy*sy)/(9*sy*sy-4);
+                }
+                break;
+            case eFilterGaussian:
+            case eFilterQuasiGaussian:
+            case eFilterGaussianFIR: // not an EdgeDetect filter
+                if (sx / 2.4 >= 0.1) {
+                    grad[0] *= 2. * OFXS_PI * (sx/2.4) * (1. /* should be sx */ /2.4);
+                }
+                if (sy / 2.4 >= 0.1) {
+                    grad[1] *= 2. * OFXS_PI * (sy/2.4) * (1. /* should be sy */ /2.4);
+                }
+                break;
+        }
+
+        bool separate = (params.edgeDetectMultiChannel == eEdgeDetectMultiChannelSeparate) ||
+                        (cimg.spectrum() == 1 && params.edgeDetectMultiChannel != eEdgeDetectMultiChannelSum);
+        if (separate) {
+            cimg_forXYC(cimg, x, y, c) {
+                double gx = grad[0](x, y, 0, c);
+                double gy = grad[1](x, y, 0, c);
+                // gradient direction is unchanged
+                double sqe = gx * gx + gy * gy;
+                double e = std::sqrt( (std::max)(sqe, 0.) );
+                cimg(x, y, 0, c) = static_cast<T>(e);
+            }
+        } else if (params.edgeDetectMultiChannel == eEdgeDetectMultiChannelRMS) {
+            cimg_forXY(cimg, x, y) {
+                double sumsq = 0;
+                cimg_forC(cimg, c) {
+                    double gx = grad[0](x, y, 0, c);
+                    double gy = grad[1](x, y, 0, c);
+                    sumsq += gx * gx + gy * gy;
+                }
+                // estimate gradient direction by making the largest component positive and summing
+                // (versions < 5 tested std::abs(g) < 0, which is always false)
+                const std::pair<double, double> g = gradientSum(grad, x, y, _edgeDetectRMSSignFix);
+                const double gradx = g.first;
+                const double grady = g.second;
+                double sqe = sumsq / cimg.spectrum();
+                double e = std::sqrt( (std::max)(sqe, 0.) );
+                cimg_forC(cimg, c) {
+                    cimg(x, y, 0, c) = static_cast<T>(e);
+                    grad[0](x, y, 0, c) = static_cast<T>(gradx);
+                    grad[1](x, y, 0, c) = static_cast<T>(grady);
+                }
+            }
+        } else if (params.edgeDetectMultiChannel == eEdgeDetectMultiChannelMax) {
+            cimg_forXY(cimg, x, y) {
+                double maxsq = 0;
+                double gradx = 0.;
+                double grady = 0.;
+                cimg_forC(cimg, c) {
+                    double gx = grad[0](x, y, 0, c);
+                    double gy = grad[1](x, y, 0, c);
+                    double sq = gx * gx + gy * gy;
+                    if (sq > maxsq) {
+                        maxsq = sq;
+                        gradx = gx;
+                        grady = gy;
+                    }
+                }
+                double e = std::sqrt( (std::max)(maxsq, 0.) );
+                cimg_forC(cimg, c) {
+                    cimg(x, y, 0, c) = static_cast<T>(e);
+                    grad[0](x, y, 0, c) = static_cast<T>(gradx);
+                    grad[1](x, y, 0, c) = static_cast<T>(grady);
+                }
+            }
+        } else if (params.edgeDetectMultiChannel == eEdgeDetectMultiChannelTensor) {
+            /*
+             Di Zenzo edge magnitude:
+
+             Jx = rx.^2 + gx.^2 + bx.^2;
+             Jy = ry.^2 + gy.^2 + by.^2;
+             Jxy = rx.*ry + gx.*gy + bx.*by;
+
+             %compute first (greatest) eigenvalue of 2x2 matrix J'*J.
+             %note that the abs() is only needed because some values may be slightly
+             %negative due to round-off error.
+             %See Section 1.3 of The Matrix Cookbook (available online).
+             D = sqrt(abs(Jx.^2 - 2*Jx.*Jy + Jy.^2 + 4*Jxy.^2));
+             e1 = (Jx + Jy + D) / 2;
+             %the 2nd eigenvalue would be:  e2 = (Jx + Jy - D) / 2;
+             
+             edge_magnitude = sqrt(e1);
+             
+             %eigenvector corresponding to this eigenvalue: (Jxy, e1 - Jx)
+
+             */
+            cimg_forXY(cimg, x, y) {
+                double Jx = 0.;
+                double Jy = 0.;
+                double Jxy = 0.;
+                cimg_forC(cimg, c) {
+                    double gx = grad[0](x, y, 0, c);
+                    double gy = grad[1](x, y, 0, c);
+                    Jx += gx * gx;
+                    Jy += gy * gy;
+                    Jxy += gx * gy;
+                }
+                double sqD = Jx * Jx - 2 * Jx * Jy + Jy * Jy + 4 * Jxy * Jxy;
+                double D = std::sqrt( (std::max)(sqD, 0.) );
+                double e1 = (Jx + Jy + D) / 2;
+                double e = std::sqrt( (std::max)(e1, 0.) );
+                cimg_forC(cimg, c) {
+                    cimg(x, y, 0, c) = static_cast<T>(e);
+                    grad[0](x, y, 0, c) = static_cast<T>(Jxy);
+                    grad[1](x, y, 0, c) = static_cast<T>(e1 - Jx);
+                }
+            }
+        } else if (params.edgeDetectMultiChannel == eEdgeDetectMultiChannelSum) {
+            cimg_forXY(cimg, x, y) {
+                double sum = 0.;
+                cimg_forC(cimg, c) {
+                    sum += std::abs( (double)grad[0](x, y, 0, c) ) + std::abs( (double)grad[1](x, y, 0, c) );
+                }
+                const std::pair<double, double> g = gradientSum(grad, x, y, /*align=*/ true);
+                cimg_forC(cimg, c) {
+                    cimg(x, y, 0, c) = static_cast<T>(sum);
+                    grad[0](x, y, 0, c) = static_cast<T>(g.first);
+                    grad[1](x, y, 0, c) = static_cast<T>(g.second);
+                }
+            }
+        }
+
+        if ( abort() ) { return; }
+
+        if ( (result == EdgeDetectResult::eMatte) && (cimg.spectrum() > 1) ) {
+            // one channel: in Separate mode, the sum of the per-channel magnitudes (the gradient
+            // direction is estimated as in RMS mode); in the other modes, all channels are the same
+            if (separate) {
+                cimg_forXY(cimg, x, y) {
+                    double sum = 0.;
+                    cimg_forC(cimg, c) {
+                        sum += cimg(x, y, 0, c);
+                    }
+                    const std::pair<double, double> g = gradientSum(grad, x, y, /*align=*/ true);
+                    cimg(x, y, 0, 0) = static_cast<T>(sum);
+                    grad[0](x, y, 0, 0) = static_cast<T>(g.first);
+                    grad[1](x, y, 0, 0) = static_cast<T>(g.second);
+                }
+                separate = false;
+            }
+            cimg.channel(0);
+            grad[0].channel(0);
+            grad[1].channel(0);
+        }
+
+        if ( abort() ) { return; }
+
+        if ( params.erodeSize > 0 ) {
+            cimg.erode( (unsigned int)std::floor((std::max)(0., params.erodeSize / params.par) * args.renderScale.x) * 2 + 1,
+                       (unsigned int)std::floor((std::max)(0., params.erodeSize) * args.renderScale.y) * 2 + 1 );
+        }
+        if ( abort() ) { return; }
+
+        if ( params.erodeSize < 0 ) {
+            cimg.dilate( (unsigned int)std::floor((std::max)(0., -params.erodeSize / params.par) * args.renderScale.x) * 2 + 1,
+                        (unsigned int)std::floor((std::max)(0., -params.erodeSize) * args.renderScale.y) * 2 + 1 );
+        }
+        if (params.edgeDetectNMS) {
+            nms(cimg, grad[0], grad[1], separate);
+        }
+        if (params.edgeDetectThreshold > 0.) {
+            const T threshold = static_cast<T>(params.edgeDetectThreshold);
+            cimg_for(cimg, p, T) {
+                if (*p < threshold) {
+                    *p = 0; // NaN is left as is
+                }
+            }
+        }
+    }
+
+    // The Prewitt gradient (3x3 kernels): a ramp of slope 1 gives 6, or 1 if normalized, as the
+    // other filters. Neumann boundary conditions, as CImg's get_gradient().
+    static CImgList<T> prewittGradient(const CImg<T>& img,
+                                       bool normalize)
+    {
+        const T norm = normalize ? T(6) : T(1);
+        CImgList<T> grad(2, img.width(), img.height(), img.depth(), img.spectrum(), (T)0);
+        const int w = img.width();
+        const int h = img.height();
+        cimg_forXYZC(img, x, y, z, c) {
+            const int xp = (std::max)(x - 1, 0);
+            const int xn = (std::min)(x + 1, w - 1);
+            const int yp = (std::max)(y - 1, 0);
+            const int yn = (std::min)(y + 1, h - 1);
+            grad[0](x, y, z, c) = ( ( img(xn, yp, z, c) + img(xn, y, z, c) + img(xn, yn, z, c) ) -
+                                    ( img(xp, yp, z, c) + img(xp, y, z, c) + img(xp, yn, z, c) ) ) / norm;
+            grad[1](x, y, z, c) = ( ( img(xp, yn, z, c) + img(x, yn, z, c) + img(xn, yn, z, c) ) -
+                                    ( img(xp, yp, z, c) + img(x, yp, z, c) + img(xn, yp, z, c) ) ) / norm;
+        }
+
+        return grad;
+    }
+
+    static double parabola(double Ip, double Ic, double In, double alpha)
+    {
+        /* equation of the parabola:
+         y = f(x) = ax^2 + bx + c
+         with:
+         In = f(1) = a + b + c
+         Ip = f(-1) = a - b - c
+         Ic = f(0) = c
+         
+         so that
+         */
+        double a = ((In-Ic) + (Ip -Ic) ) / 2;
+        double b = (In - Ip) / 2;
+        double c = Ic;
+        return a * alpha * alpha + b * alpha + c;
+    }
+
+    // maximul value of the parabola
+    static double parabola_maxval(double Ip, double Ic, double In)
+    {
+        /* equation of the parabola:
+         y = f(x) = ax^2 + bx + c
+         with:
+         In = f(1) = a + b + c
+         Ip = f(-1) = a - b - c
+         Ic = f(0) = c
+
+         so that
+         */
+        double a = ((In-Ic) + (Ip -Ic) ) / 2;
+        double b = (In - Ip) / 2;
+        double c = Ic;
+        /*
+         The extremum is obtained for x such that f'(x) = 2ax + b = 0 => x = -b/2a
+         The value at the extremum is
+         */
+        return c - b * b / (4*a);
+    }
+
+    void nms(cimg_library::CImg<cimgpix_t>& cimg,
+             const cimg_library::CImg<cimgpix_t>& gx,
+             const cimg_library::CImg<cimgpix_t>& gy,
+             bool separate)
+    {
+        int cmax = separate ? cimg.spectrum() : 1;
+        const cimg_library::CImg<cimgpix_t> I(cimg, /* is_shared=*/false); // copy input image
+        cimg_forXY(cimg, x, y) {
+            if ( x == 0 || x == (cimg.width() - 1) || y == 0 || y == (cimg.height() - 1) ) {
+                cimg_forC(cimg, c) {
+                    cimg(x,y,0,c) = 0.;
+                }
+                continue;
+            }
+            for (int c = 0; c < cmax; ++c) {
+                cimgpix_t gradx = gx(x,y,0,c);
+                cimgpix_t grady = gy(x,y,0,c);
+                if (gradx == 0. && grady == 0.) {
+                    // suppress the non-maximum
+                    if (separate) {
+                        cimg(x,y,0,c) = 0.;
+                    } else {
+                        cimg_forC(cimg, c1) {
+                            cimg(x,y,0,c1) = 0.;
+                        }
+                    }
+                    continue;
+                }
+                bool horiz = std::abs(gradx) >= std::abs(grady);
+                // the values that are used for gradient magnitude interp
+                cimgpix_t Ipp, Ipc, Ipn, Inp, Inc, Inn;
+                if (horiz) {
+                    Ipp = I(x-1,y-1,0,c);
+                    Ipc = I(x-1,y  ,0,c);
+                    Ipn = I(x-1,y+1,0,c);
+                    Inp = I(x+1,y-1,0,c);
+                    Inc = I(x+1,y  ,0,c);
+                    Inn = I(x+1,y+1,0,c);
+                } else {
+                    // switch to the horizontal gradient case
+                    std::swap(gradx, grady);
+                    Ipp = I(x-1,y-1,0,c);
+                    Ipc = I(x,  y-1,0,c);
+                    Ipn = I(x+1,y-1,0,c);
+                    Inp = I(x-1,y+1,0,c);
+                    Inc = I(x,  y+1,0,c);
+                    Inn = I(x+1,y+1,0,c);
+                }
+                // in [-1,1] for finite gradients, and +-0 if only gradx (the larger one) is infinite; NaN if a
+                // gradient (from the pixels) is NaN, or if both are infinite: then the local-maximum test
+                // below fails, so that the pixel is suppressed (no int conversion)
+                double alpha = grady / gradx;
+                // parabolic interpolation of the image values
+                double Ip = parabola(Ipp, Ipc, Ipn, -alpha);
+                double In = parabola(Inp, Inc, Inn, +alpha);
+                double Ic = I(x,y,0,c);
+                if (Ip < Ic && Ic >= In) {
+                    // local maximum. If we were doing subpixel edge detection, we would interpolate the position here
+                    // (see [Devernay1995])
+                    // compute maximum value
+                    double Imax = parabola_maxval(Ip, Ic, In);
+                    if (separate) {
+                        cimg(x,y,0,c) = static_cast<T>(Imax);
+                    } else {
+                        cimg_forC(cimg, c1) {
+                            cimg(x,y,0,c1) = static_cast<T>(Imax);
+                        }
+                    }
+                } else {
+                    // suppress the non-maximum
+                    if (separate) {
+                        cimg(x,y,0,c) = 0.;
+                    } else {
+                        cimg_forC(cimg, c1) {
+                            cimg(x,y,0,c1) = 0.;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
+private:
+
+    // params
+    const BlurPluginEnum _blurPlugin;
+    const bool _edgeDetectRMSSignFix; // EdgeDetect versions < 5 never flipped the gradient sign in RMS mode
+    const bool _sharpenSoftenMinMax; // Sharpen and Soften version 5: Minimum and Maximum parameters
+    const bool _erodeBlurGaussian; // ErodeBlur version 5: FIR Gaussian blur and its thresholds (erodeBlurGeometry())
+    const FilterEnum _lastFilter; // the last Filter option of this plug-in and version (FIR Gaussian, or Quadratic)
+    const bool _edgeDetectV5; // EdgeDetect version 5: the Sum multichannel operation, and the version 5 defaults
+    DoubleParam *_sharpenSoftenAmount;
+    DoubleParam *_sharpenSoftenMinimum;
+    DoubleParam *_sharpenSoftenMaximum;
+    Double2DParam *_size;
+    DoubleParam *_erodeSize;
+    Double2DParam *_erodeSize2D; // version 5
+    IntParam *_erodeQuality; // version 5
+    DoubleParam *_erodeBlur;
+    BooleanParam *_uniform;
+    IntParam *_orderX;
+    IntParam *_orderY;
+    DoubleParam *_bloomRatio;
+    IntParam *_bloomCount;
+    BooleanParam *_edgeExtendPremult;
+    DoubleParam *_edgeExtendSize;
+    IntParam *_edgeExtendCount;
+    BooleanParam *_edgeExtendUnpremult;
+    ChoiceParam *_colorspace;
+    ChoiceParam *_boundary;
+    ChoiceParam *_filter;
+    ChoiceParam *_edgeDetectFilter;
+    ChoiceParam *_edgeDetectMultiChannel;
+    DoubleParam *_edgeDetectBlur;
+    DoubleParam *_edgeDetectErode;
+    BooleanParam *_edgeDetectNMS;
+    DoubleParam *_edgeDetectThreshold;
+    ChoiceParam *_edgeDetectOutput;
+    BooleanParam *_edgeDetectNormalize; // version 5
+    BooleanParam *_expandRoD;
+    BooleanParam *_cropToFormat;
+    DoubleParam *_alphaThreshold;
+};
+
+
+void
+CImgBlurPlugin::describe(ImageEffectDescriptor& desc,
+                         int majorVersion,
+                         int /*minorVersion*/,
+                         BlurPluginEnum blurPlugin)
+{
+    if ( majorVersion < latestMajorVersion(blurPlugin) ) {
+        desc.setIsObsolete(true);
+    }
+    // basic labels
+    switch (blurPlugin) {
+    case eBlurPluginBlur:
+        desc.setLabel(kPluginName);
+        desc.setPluginDescription(kPluginDescriptionFull);
+        break;
+    case eBlurPluginLaplacian:
+        desc.setLabel(kPluginNameLaplacian);
+        desc.setPluginDescription(kPluginDescriptionLaplacian);
+        break;
+   case eBlurPluginSharpen:
+        desc.setLabel(kPluginNameSharpen);
+        desc.setPluginDescription(kPluginDescriptionSharpen);
+        break;
+   case eBlurPluginSoften:
+        desc.setLabel(kPluginNameSoften);
+        desc.setPluginDescription(kPluginDescriptionSoften);
+        break;
+    case eBlurPluginChromaBlur:
+        desc.setLabel(kPluginNameChromaBlur);
+        desc.setPluginDescription(kPluginDescriptionChromaBlur);
+        break;
+    case eBlurPluginBloom:
+        desc.setLabel(kPluginNameBloom);
+        desc.setPluginDescription(kPluginDescriptionBloom);
+        break;
+    case eBlurPluginErodeBlur:
+        desc.setLabel(kPluginNameErodeBlur);
+        desc.setPluginDescription( (majorVersion >= kPluginVersionMajorErodeBlur) ? kPluginDescriptionErodeBlur : kPluginDescriptionErodeBlurV4 );
+        break;
+    case eBlurPluginEdgeExtend:
+        desc.setLabel(kPluginNameEdgeExtend);
+        desc.setPluginDescription(kPluginDescriptionEdgeExtend);
+        break;
+    case eBlurPluginEdgeDetect:
+        desc.setLabel(kPluginNameEdgeDetect);
+        desc.setPluginDescription( (majorVersion >= kPluginVersionMajorEdgeDetect) ? kPluginDescriptionEdgeDetect : kPluginDescriptionEdgeDetectV4 );
+        break;
+    }
+    desc.setPluginGrouping(kPluginGrouping);
+
+    // add supported context
+    desc.addSupportedContext(eContextFilter);
+    desc.addSupportedContext(eContextGeneral);
+
+    // add supported pixel depths
+    //desc.addSupportedBitDepth(eBitDepthUByte);
+    //desc.addSupportedBitDepth(eBitDepthUShort);
+    desc.addSupportedBitDepth(eBitDepthFloat);
+
+    // set a few flags
+    desc.setSingleInstance(false);
+    desc.setHostFrameThreading(kHostFrameThreading);
+    desc.setSupportsMultiResolution(kSupportsMultiResolution);
+    desc.setSupportsTiles(kSupportsTiles);
+    desc.setTemporalClipAccess(false);
+    desc.setRenderTwiceAlways(true);
+    desc.setSupportsMultipleClipPARs(kSupportsMultipleClipPARs);
+    desc.setSupportsMultipleClipDepths(kSupportsMultipleClipDepths);
+    desc.setRenderThreadSafety(kRenderThreadSafety);
+}
+
+void
+CImgBlurPlugin::describeInContext(ImageEffectDescriptor& desc,
+                                  ContextEnum context,
+                                  int majorVersion,
+                                  int /*minorVersion*/,
+                                  BlurPluginEnum blurPlugin)
+{
+    // create the clips and params
+
+    bool processRGB;
+    bool processAlpha;
+    if (blurPlugin == eBlurPluginErodeBlur) {
+        processRGB = false;
+        processAlpha = true;
+    } else if (blurPlugin == eBlurPluginEdgeDetect) {
+        processRGB = true;
+        processAlpha = false;
+    } else {
+        processRGB = true;
+        if ( majorVersion >= 4 ) {
+            processAlpha = true;
+        } else {
+            processAlpha = false; // wrong default before 3.1
+        }
+    }
+
+    PageParamDescriptor *page = CImgBlurPlugin::describeInContextClips(desc, context,
+                                                                            kSupportsRGBA,
+                                                                            (blurPlugin == eBlurPluginEdgeExtend) ? false : kSupportsRGB,
+                                                                            (blurPlugin == eBlurPluginEdgeExtend || blurPlugin == eBlurPluginChromaBlur) ? false : kSupportsXY,
+                                                                            (blurPlugin == eBlurPluginEdgeExtend || blurPlugin == eBlurPluginChromaBlur) ? false : kSupportsAlpha,
+                                                                            kSupportsTiles);
+    // EdgeDetect: the edge detection filter comes before the channels (#388)
+    if (blurPlugin == eBlurPluginEdgeDetect) {
+        ChoiceParamDescriptor *param = desc.defineChoiceParam(kParamEdgeDetectFilter);
+        param->setLabel(kParamEdgeDetectFilterLabel);
+        param->setHint( (majorVersion >= kPluginVersionMajorEdgeDetect) ? kParamEdgeDetectFilterHint : kParamEdgeDetectFilterHintV4 );
+        assert(param->getNOptions() == eEdgeDetectFilterSimple);
+        param->appendOption(kParamEdgeDetectFilterOptionSimple);
+        assert(param->getNOptions() == eEdgeDetectFilterSobel);
+        param->appendOption(kParamEdgeDetectFilterOptionSobel);
+        assert(param->getNOptions() == eEdgeDetectFilterRotationInvariant);
+        param->appendOption(kParamEdgeDetectFilterOptionRotationInvariant);
+        assert(param->getNOptions() == eEdgeDetectFilterQuasiGaussian);
+        param->appendOption(kParamEdgeDetectFilterOptionQuasiGaussian);
+        assert(param->getNOptions() == eEdgeDetectFilterGaussian);
+        param->appendOption(kParamEdgeDetectFilterOptionGaussian);
+        assert(param->getNOptions() == eEdgeDetectFilterBox);
+        param->appendOption(kParamEdgeDetectFilterOptionBox);
+        assert(param->getNOptions() == eEdgeDetectFilterTriangle);
+        param->appendOption(kParamEdgeDetectFilterOptionTriangle);
+        assert(param->getNOptions() == eEdgeDetectFilterQuadratic);
+        param->appendOption(kParamEdgeDetectFilterOptionQuadratic);
+        assert(param->getNOptions() == eEdgeDetectFilterPrewitt);
+        param->appendOption(kParamEdgeDetectFilterOptionPrewitt);
+        param->setDefault( (int)( (majorVersion >= kPluginVersionMajorEdgeDetect) ? kParamEdgeDetectFilterDefault : kParamEdgeDetectFilterDefaultV4 ) );
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    // EdgeDetect version 5: Normalize (the Sobel and Prewitt kernels), after the filter (version 4
+    // always normalizes them)
+    if (blurPlugin == eBlurPluginEdgeDetect && majorVersion >= kPluginVersionMajorEdgeDetect) {
+        BooleanParamDescriptor *param = desc.defineBooleanParam(kParamEdgeDetectNormalize);
+        param->setLabel(kParamEdgeDetectNormalizeLabel);
+        param->setHint(kParamEdgeDetectNormalizeHint);
+        param->setDefault(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    CImgBlurPlugin::describeProcessParams(desc, page, processRGB, processAlpha,
+                                          /*processIsSecret=*/ (blurPlugin == eBlurPluginEdgeExtend));
+    // EdgeDetect: the threshold comes after the channels, as in the node of the same name (issue #314)
+    if (blurPlugin == eBlurPluginEdgeDetect) {
+        DoubleParamDescriptor *param = desc.defineDoubleParam(kParamEdgeDetectThreshold);
+        param->setLabel(kParamEdgeDetectThresholdLabel);
+        param->setHint( (majorVersion >= kPluginVersionMajorEdgeDetect) ? kParamEdgeDetectThresholdHint : kParamEdgeDetectThresholdHintV4 );
+        param->setRange(0., DBL_MAX);
+        // version 5: the Sobel and Prewitt edges are not normalized (e.g. Sobel with Sum gives 12 next
+        // to a unit step in R, G and B)
+        param->setDisplayRange(0., (majorVersion >= kPluginVersionMajorEdgeDetect) ? 20. : 1.);
+        param->setDefault(0.);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    // EdgeDetect version 5: the output comes after the threshold, as in the node of the same name (issue #314)
+    if (blurPlugin == eBlurPluginEdgeDetect && majorVersion >= kPluginVersionMajorEdgeDetect) {
+        ChoiceParamDescriptor *param = desc.defineChoiceParam(kParamEdgeDetectOutput);
+        param->setLabel(kParamEdgeDetectOutputLabel);
+        param->setHint(kParamEdgeDetectOutputHint);
+        assert(param->getNOptions() == eEdgeDetectOutputProcessed);
+        param->appendOption(kParamEdgeDetectOutputOptionProcessed);
+        assert(param->getNOptions() == eEdgeDetectOutputAlpha);
+        param->appendOption(kParamEdgeDetectOutputOptionAlpha);
+        param->setDefault( (int)kParamEdgeDetectOutputDefault );
+        desc.addClipPreferencesSlaveParam(*param); // the Alpha output of an RGB input is RGBA
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    if ( hasSharpenMinMax(blurPlugin, majorVersion) ) {
+        // Minimum and Maximum (version 5): any value, as in the reference (a negative Maximum gives a
+        // constant change of -Maximum against the sign of the difference)
+        auto defineMinMax = [&](const char* name, const char* label, const char* hint, double defaultValue) {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(name);
+            param->setLabel(label);
+            param->setHint(hint);
+            param->setDisplayRange(0., 1.);
+            param->setDefault(defaultValue);
+            if (page) {
+                page->addChild(*param);
+            }
+        };
+        defineMinMax(kParamSharpenSoftenMinimum, kParamSharpenSoftenMinimumLabel, kParamSharpenSoftenMinimumHint,
+                     kParamSharpenSoftenMinimumDefault);
+        defineMinMax(kParamSharpenSoftenMaximum, kParamSharpenSoftenMaximumLabel, kParamSharpenSoftenMaximumHint,
+                     kParamSharpenSoftenMaximumDefault);
+    }
+    if (blurPlugin == eBlurPluginSharpen ||
+        blurPlugin == eBlurPluginSoften) {
+        {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(kParamSharpenSoftenAmount);
+            param->setLabel(kParamSharpenSoftenAmountLabel);
+            param->setHint(blurPlugin == eBlurPluginSharpen ? kParamSharpenAmountHint : kParamSoftenAmountHint);
+            param->setDisplayRange(0., 1.);
+            param->setDefault(blurPlugin == eBlurPluginSharpen ? 1. : 0.5);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+    if (blurPlugin == eBlurPluginErodeBlur) {
+        if (majorVersion >= kPluginVersionMajorErodeBlur) {
+            // version 5: per axis (#491)
+            Double2DParamDescriptor *param = desc.defineDouble2DParam(kParamErodeSize);
+            param->setLabel(kParamErodeSizeLabel);
+            param->setHint(kParamErodeSizeHint);
+            param->setDoubleType(eDoubleTypeXY);
+            param->setDisplayRange(-100, -100, 100, 100);
+            param->setDefault(-1, -1);
+            param->setDigits(1);
+            param->setIncrement(0.1);
+            if (page) {
+                page->addChild(*param);
+            }
+        } else {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(kParamErodeSize);
+            param->setLabel(kParamErodeSizeLabel);
+            param->setHint(kParamErodeSizeHintV4);
+            param->setDisplayRange(-100, 100);
+            param->setDefault(-1);
+            param->setDigits(1);
+            param->setIncrement(0.1);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(kParamErodeBlur);
+            param->setLabel(kParamErodeBlurLabel);
+            param->setHint( (majorVersion >= kPluginVersionMajorErodeBlur) ? kParamErodeBlurHint : kParamErodeBlurHintV4 );
+            param->setRange(-0.5, DBL_MAX);
+            param->setDisplayRange(0, 1);
+            param->setDefault(0);
+            param->setDigits(1);
+            param->setIncrement(0.1);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        if (majorVersion >= kPluginVersionMajorErodeBlur) {
+            // version 5 (#490)
+            IntParamDescriptor *param = desc.defineIntParam(kParamErodeQuality);
+            param->setLabel(kParamErodeQualityLabel);
+            param->setHint(kParamErodeQualityHint);
+            param->setRange(1, 1000);
+            param->setDisplayRange(1, 100);
+            param->setDefault(kParamErodeQualityDefault);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+    if (blurPlugin == eBlurPluginEdgeExtend) {
+        {
+            BooleanParamDescriptor *param = desc.defineBooleanParam(kParamEdgeExtendPremult);
+            param->setLabel(kParamEdgeExtendPremultLabel);
+            param->setHint(kParamEdgeExtendPremultHint);
+            param->setDefault(false);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(kParamEdgeExtendSize);
+            param->setLabel(kParamEdgeExtendSizeLabel);
+            param->setHint(kParamEdgeExtendSizeHint);
+            param->setRange(0, DBL_MAX);
+            param->setDisplayRange(0, 100);
+            param->setDefault(20.);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            IntParamDescriptor *param = desc.defineIntParam(kParamEdgeExtendCount);
+            param->setLabel(kParamEdgeExtendCountLabel);
+            param->setHint(kParamEdgeExtendCountHint);
+            param->setRange(1, INT_MAX);
+            param->setDisplayRange(1, 10);
+            param->setDefault(kParamEdgeExtendCountDefault);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            BooleanParamDescriptor *param = desc.defineBooleanParam(kParamEdgeExtendUnpremult);
+            param->setLabel(kParamEdgeExtendUnpremultLabel);
+            param->setHint(kParamEdgeExtendUnpremultHint);
+            param->setDefault(false);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+    if (blurPlugin == eBlurPluginBlur ||
+        blurPlugin == eBlurPluginLaplacian ||
+        blurPlugin == eBlurPluginSharpen ||
+        blurPlugin == eBlurPluginSoften ||
+        blurPlugin == eBlurPluginChromaBlur ||
+        blurPlugin == eBlurPluginBloom) {
+        {
+            Double2DParamDescriptor *param = desc.defineDouble2DParam(kParamSize);
+            param->setLabel(kParamSizeLabel);
+            param->setHint(kParamSizeHint);
+            param->setRange(0, 0, 1000, 1000);
+            if (blurPlugin == eBlurPluginChromaBlur) {
+                param->setDisplayRange(0, 0, 10, 10);
+            } else {
+                param->setDisplayRange(0, 0, 100, 100);
+            }
+            if (blurPlugin == eBlurPluginLaplacian || blurPlugin == eBlurPluginSharpen || blurPlugin == eBlurPluginSoften) {
+                param->setDefault(kParamSizeDefaultLaplacian, kParamSizeDefaultLaplacian);
+            } else {
+                param->setDefault(kParamSizeDefault, kParamSizeDefault);
+            }
+            param->setDoubleType(eDoubleTypeXY);
+            param->setDigits(1);
+            param->setIncrement(0.1);
+            param->setLayoutHint(eLayoutHintNoNewLine, 1);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            BooleanParamDescriptor *param = desc.defineBooleanParam(kParamUniform);
+            param->setLabel(kParamUniformLabel);
+            param->setHint(kParamUniformHint);
+            // uniform parameter is false by default on Natron
+            // https://github.com/MrKepzie/Natron/issues/1204
+            param->setDefault(!getImageEffectHostDescription()->isNatron);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+
+    if (blurPlugin == eBlurPluginBlur) {
+        {
+            IntParamDescriptor *param = desc.defineIntParam(kParamOrderX);
+            param->setLabel(kParamOrderXLabel);
+            param->setHint(kParamOrderXHint);
+            param->setRange(0, 2);
+            param->setDisplayRange(0, 2);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            IntParamDescriptor *param = desc.defineIntParam(kParamOrderY);
+            param->setLabel(kParamOrderYLabel);
+            param->setHint(kParamOrderYHint);
+            param->setRange(0, 2);
+            param->setDisplayRange(0, 2);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+    if (blurPlugin == eBlurPluginBloom) {
+        {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(kParamBloomRatio);
+            param->setLabel(kParamBloomRatioLabel);
+            param->setHint(kParamBloomRatioHint);
+            param->setRange(1., DBL_MAX);
+            param->setDisplayRange(1., 4.);
+            param->setDefault(kParamBloomRatioDefault);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            IntParamDescriptor *param = desc.defineIntParam(kParamBloomCount);
+            param->setLabel(kParamBloomCountLabel);
+            param->setHint(kParamBloomCountHint);
+            param->setRange(1, INT_MAX);
+            param->setDisplayRange(1, 10);
+            param->setDefault(kParamBloomCountDefault);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+    if (blurPlugin == eBlurPluginChromaBlur) {
+        ChoiceParamDescriptor *param = desc.defineChoiceParam(kParamColorspace);
+        param->setLabel(kParamColorspaceLabel);
+        param->setHint(kParamColorspaceHint);
+        assert(param->getNOptions() == eColorspaceRec709);
+        param->appendOption(kParamColorspaceOptionRec709);
+        assert(param->getNOptions() == eColorspaceRec2020);
+        param->appendOption(kParamColorspaceOptionRec2020);
+        assert(param->getNOptions() == eColorspaceACESAP0);
+        param->appendOption(kParamColorspaceOptionACESAP0);
+        assert(param->getNOptions() == eColorspaceACESAP1);
+        param->appendOption(kParamColorspaceOptionACESAP1);
+        param->setDefault( (int)eColorspaceRec709 );
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+
+    if (blurPlugin == eBlurPluginBlur ||
+        blurPlugin == eBlurPluginBloom) {
+        ChoiceParamDescriptor *param = desc.defineChoiceParam(kParamBoundary);
+        param->setLabel(kParamBoundaryLabel);
+        param->setHint(kParamBoundaryHint);
+        assert(param->getNOptions() == eBoundaryDirichlet && param->getNOptions() == 0);
+        param->appendOption(kParamBoundaryOptionDirichlet);
+        assert(param->getNOptions() == eBoundaryNeumann && param->getNOptions() == 1);
+        param->appendOption(kParamBoundaryOptionNeumann);
+        //assert(param->getNOptions() == eBoundaryPeriodic && param->getNOptions() == 2);
+        //param->appendOption(kParamBoundaryOptionPeriodic, kParamBoundaryOptionPeriodicHint);
+        if (blurPlugin == eBlurPluginLaplacian || blurPlugin == eBlurPluginSharpen || blurPlugin == eBlurPluginSoften) {
+            // coverity[dead_error_line]
+            param->setDefault( (int)kParamBoundaryDefaultLaplacian );
+        } else if (blurPlugin == eBlurPluginBloom) {
+            // coverity[dead_error_line]
+            param->setDefault( (int)kParamBoundaryDefaultBloom );
+        } else if (blurPlugin == eBlurPluginEdgeExtend) {
+            // coverity[dead_error_line]
+            param->setDefault( (int)kParamBoundaryDefaultEdgeExtend );
+        } else {
+            // coverity[dead_error_line]
+            param->setDefault( (int)kParamBoundaryDefault );
+        }
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    if (blurPlugin == eBlurPluginBlur ||
+        blurPlugin == eBlurPluginLaplacian ||
+        blurPlugin == eBlurPluginSharpen ||
+        blurPlugin == eBlurPluginSoften ||
+        blurPlugin == eBlurPluginChromaBlur ||
+        blurPlugin == eBlurPluginBloom ||
+        blurPlugin == eBlurPluginEdgeExtend) { // all except EdgeDetect and ErodeBlur
+        ChoiceParamDescriptor *param = desc.defineChoiceParam(kParamFilter);
+        param->setLabel(kParamFilterLabel);
+        param->setHint(kParamFilterHint);
+        assert(param->getNOptions() == eFilterQuasiGaussian && param->getNOptions() == 0);
+        param->appendOption(kParamFilterOptionQuasiGaussian);
+        assert(param->getNOptions() == eFilterGaussian && param->getNOptions() == 1);
+        param->appendOption(kParamFilterOptionGaussian);
+        assert(param->getNOptions() == eFilterBox && param->getNOptions() == 2);
+        param->appendOption(kParamFilterOptionBox);
+        assert(param->getNOptions() == eFilterTriangle && param->getNOptions() == 3);
+        param->appendOption(kParamFilterOptionTriangle);
+        assert(param->getNOptions() == eFilterQuadratic && param->getNOptions() == 4);
+        param->appendOption(kParamFilterOptionQuadratic);
+        if ( hasFIRGaussian(blurPlugin, majorVersion) ) {
+            assert(param->getNOptions() == eFilterGaussianFIR && param->getNOptions() == 5);
+            param->appendOption(kParamFilterOptionGaussianFIR);
+            param->setDefault( (int)kParamFilterDefaultFIR );
+        } else if (blurPlugin == eBlurPluginBloom) {
+            param->setDefault( (int)kParamFilterDefaultBloom );
+        } else if (blurPlugin == eBlurPluginEdgeExtend) {
+            param->setDefault( (int)kParamFilterDefaultEdgeExtend );
+        } else {
+            param->setDefault( (int)kParamFilterDefault );
+        }
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    if (blurPlugin == eBlurPluginEdgeDetect) {
+        {
+            ChoiceParamDescriptor *param = desc.defineChoiceParam(kParamEdgeDetectMultiChannel);
+            param->setLabel(kParamEdgeDetectMultiChannelLabel);
+            const bool v5 = (majorVersion >= kPluginVersionMajorEdgeDetect);
+            param->setHint(v5 ? kParamEdgeDetectMultiChannelHint : kParamEdgeDetectMultiChannelHintV4);
+            assert(param->getNOptions() == eEdgeDetectMultiChannelSeparate);
+            if (v5) {
+                param->appendOption(kParamEdgeDetectMultiChannelOptionSeparate);
+            } else {
+                param->appendOption(kParamEdgeDetectMultiChannelOptionSeparateV4);
+            }
+            assert(param->getNOptions() == eEdgeDetectMultiChannelRMS);
+            param->appendOption(kParamEdgeDetectMultiChannelOptionRMS);
+            assert(param->getNOptions() == eEdgeDetectMultiChannelMax);
+            param->appendOption(kParamEdgeDetectMultiChannelOptionMax);
+            assert(param->getNOptions() == eEdgeDetectMultiChannelTensor);
+            param->appendOption(kParamEdgeDetectMultiChannelOptionTensor);
+            if (v5) {
+                assert(param->getNOptions() == eEdgeDetectMultiChannelSum);
+                param->appendOption(kParamEdgeDetectMultiChannelOptionSum);
+            }
+            param->setDefault( (int)(v5 ? kParamEdgeDetectMultiChannelDefault : kParamEdgeDetectMultiChannelDefaultV4) );
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(kParamEdgeDetectBlur);
+            param->setLabel(kParamEdgeDetectBlurLabel);
+            param->setHint(kParamEdgeDetectBlurHint);
+            param->setRange(0., DBL_MAX);
+            param->setDisplayRange(0., 100.);
+            param->setDefault(0);
+            param->setDigits(1);
+            param->setIncrement(0.1);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(kParamEdgeDetectErode);
+            param->setLabel(kParamEdgeDetectErodeLabel);
+            param->setHint(kParamEdgeDetectErodeHint);
+            param->setDisplayRange(-10, 10);
+            param->setDefault(0);
+            param->setDigits(1);
+            param->setIncrement(0.1);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            BooleanParamDescriptor *param = desc.defineBooleanParam(kParamEdgeDetectNMS);
+            param->setLabel(kParamEdgeDetectNMSLabel);
+            param->setHint(kParamEdgeDetectNMSHint);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+    if (blurPlugin == eBlurPluginBlur ||
+        blurPlugin == eBlurPluginBloom ||
+        blurPlugin == eBlurPluginErodeBlur ||
+        blurPlugin == eBlurPluginEdgeExtend ||
+        blurPlugin == eBlurPluginEdgeDetect) {
+        BooleanParamDescriptor *param = desc.defineBooleanParam(kParamExpandRoD);
+        param->setLabel(kParamExpandRoDLabel);
+        param->setHint(kParamExpandRoDHint);
+        param->setDefault(blurPlugin != eBlurPluginBloom); // the expanded RoD of Bloom may be very large
+#ifdef OFX_EXTENSIONS_NATRON
+        if (getImageEffectHostDescription()->isNatron) {
+            param->setLayoutHint(eLayoutHintNoNewLine); // on the same line as crop to format
+        }
+#endif
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+#ifdef OFX_EXTENSIONS_NATRON
+    if (getImageEffectHostDescription()->isNatron) {
+        if (blurPlugin != eBlurPluginChromaBlur && blurPlugin != eBlurPluginLaplacian && blurPlugin != eBlurPluginSharpen && blurPlugin != eBlurPluginSoften) {
+            BooleanParamDescriptor *param = desc.defineBooleanParam(kParamCropToFormat);
+            param->setLabel(kParamCropToFormatLabel);
+            param->setHint(kParamCropToFormatHint);
+            param->setDefault(true);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+#endif
+    if (blurPlugin == eBlurPluginBlur || blurPlugin == eBlurPluginBloom) {
+        {
+            DoubleParamDescriptor *param = desc.defineDoubleParam(kParamAlphaThreshold);
+            param->setLabel(kParamAlphaThresholdLabel);
+            param->setHint(kParamAlphaThresholdHint);
+            param->setRange(0., DBL_MAX);
+            param->setDisplayRange(0., 1.);
+            param->setDefault(0.);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+    CImgBlurPlugin::describeInContextEnd(desc, context, page, blurPlugin != eBlurPluginEdgeExtend);
+} // CImgBlurPlugin::describeInContext
+
+//
+// CImgBlurPluginFactory
+//
+mDeclarePluginFactory(CImgBlurPluginFactory0, {ofxsThreadSuiteCheck();}, {});
+
+void
+CImgBlurPluginFactory0::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe( desc, getMajorVersion(), getMinorVersion() );
+}
+
+void
+CImgBlurPluginFactory0::describeInContext(ImageEffectDescriptor& desc,
+                                                       ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext( desc, context, getMajorVersion(), getMinorVersion() );
+}
+
+ImageEffect*
+CImgBlurPluginFactory0::createInstance(OfxImageEffectHandle handle,
+                                                    ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle);
+}
+
+mDeclarePluginFactoryVersioned(CImgBlurPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgBlurPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe( desc, this->getMajorVersion(), this->getMinorVersion() );
+}
+
+template<unsigned int majorVersion>
+void
+CImgBlurPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                       ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext( desc, context, this->getMajorVersion(), this->getMinorVersion() );
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgBlurPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                    ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginBlur, majorVersion);
+}
+
+//
+// CImgLaplacianPluginFactory
+//
+mDeclarePluginFactoryVersioned(CImgLaplacianPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgLaplacianPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe(desc, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginLaplacian);
+}
+
+template<unsigned int majorVersion>
+void
+CImgLaplacianPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                            ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext(desc, context, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginLaplacian);
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgLaplacianPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                         ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginLaplacian, majorVersion);
+}
+
+//
+// CImgChromaBlurPluginFactory
+//
+mDeclarePluginFactoryVersioned(CImgChromaBlurPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgChromaBlurPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe(desc, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginChromaBlur);
+}
+
+template<unsigned int majorVersion>
+void
+CImgChromaBlurPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                             ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext(desc, context, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginChromaBlur);
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgChromaBlurPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                          ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginChromaBlur);
+}
+
+//
+// CImgBloomPluginFactory
+//
+mDeclarePluginFactoryVersioned(CImgBloomPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgBloomPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe(desc, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginBloom);
+}
+
+template<unsigned int majorVersion>
+void
+CImgBloomPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                        ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext(desc, context, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginBloom);
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgBloomPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                     ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginBloom);
+}
+
+//
+// CImgErodeBlurPluginFactory
+//
+mDeclarePluginFactoryVersioned(CImgErodeBlurPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgErodeBlurPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe(desc, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginErodeBlur);
+}
+
+template<unsigned int majorVersion>
+void
+CImgErodeBlurPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                            ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext(desc, context, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginErodeBlur);
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgErodeBlurPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                         ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginErodeBlur, majorVersion);
+}
+
+//
+// CImgSharpenPluginFactory
+//
+mDeclarePluginFactoryVersioned(CImgSharpenPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgSharpenPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe(desc, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginSharpen);
+}
+
+template<unsigned int majorVersion>
+void
+CImgSharpenPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                          ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext(desc, context, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginSharpen);
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgSharpenPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                       ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginSharpen, majorVersion);
+}
+
+//
+// CImgSoftenPluginFactory
+//
+mDeclarePluginFactoryVersioned(CImgSoftenPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgSoftenPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe(desc, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginSoften);
+}
+
+template<unsigned int majorVersion>
+void
+CImgSoftenPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                         ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext(desc, context, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginSoften);
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgSoftenPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                      ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginSoften, majorVersion);
+}
+
+//
+// CImgEdgeExtendPluginFactory
+//
+mDeclarePluginFactoryVersioned(CImgEdgeExtendPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgEdgeExtendPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe(desc, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginEdgeExtend);
+}
+
+template<unsigned int majorVersion>
+void
+CImgEdgeExtendPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                         ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext(desc, context, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginEdgeExtend);
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgEdgeExtendPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                      ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginEdgeExtend);
+}
+
+//
+// CImgEdgeDetectPluginFactory
+//
+mDeclarePluginFactoryVersioned(CImgEdgeDetectPluginFactory, {ofxsThreadSuiteCheck();}, {});
+
+template<unsigned int majorVersion>
+void
+CImgEdgeDetectPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
+{
+    return CImgBlurPlugin::describe(desc, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginEdgeDetect);
+}
+
+template<unsigned int majorVersion>
+void
+CImgEdgeDetectPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                             ContextEnum context)
+{
+    return CImgBlurPlugin::describeInContext(desc, context, this->getMajorVersion(), this->getMinorVersion(), eBlurPluginEdgeDetect);
+}
+
+template<unsigned int majorVersion>
+ImageEffect*
+CImgEdgeDetectPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                          ContextEnum /*context*/)
+{
+    return new CImgBlurPlugin(handle, eBlurPluginEdgeDetect, majorVersion);
+}
+
+
+// Declare old versions for backward compatibility.
+// They have default for processAlpha set to false
+static CImgBlurPluginFactory<3> oldp1(kPluginIdentifier, kPluginVersionMinorOld);
+static CImgLaplacianPluginFactory<3> oldp2(kPluginIdentifierLaplacian, kPluginVersionMinorOld);
+static CImgChromaBlurPluginFactory<3> oldp3(kPluginIdentifierChromaBlur, kPluginVersionMinorOld);
+static CImgBloomPluginFactory<3> oldp4(kPluginIdentifierBloom, kPluginVersionMinorOld);
+mRegisterPluginFactoryInstance(oldp1)
+mRegisterPluginFactoryInstance(oldp2)
+mRegisterPluginFactoryInstance(oldp3)
+mRegisterPluginFactoryInstance(oldp4)
+// EdgeDetect version 4 is kept for backward compatibility (RMS gradient direction)
+static CImgEdgeDetectPluginFactory<kPluginVersionMajor> oldp9(kPluginIdentifierEdgeDetect, kPluginVersionMinor);
+mRegisterPluginFactoryInstance(oldp9)
+// Blur, Laplacian, Sharpen and Soften version 4 are kept for backward compatibility (IIR Gaussian default,
+// no Minimum and Maximum in Sharpen and Soften)
+static CImgBlurPluginFactory<kPluginVersionMajor> old4p1(kPluginIdentifier, kPluginVersionMinor);
+static CImgLaplacianPluginFactory<kPluginVersionMajor> old4p2(kPluginIdentifierLaplacian, kPluginVersionMinor);
+static CImgSharpenPluginFactory<kPluginVersionMajor> old4p6(kPluginIdentifierSharpen, kPluginVersionMinor);
+static CImgSoftenPluginFactory<kPluginVersionMajor> old4p7(kPluginIdentifierSoften, kPluginVersionMinor);
+mRegisterPluginFactoryInstance(old4p1)
+mRegisterPluginFactoryInstance(old4p2)
+mRegisterPluginFactoryInstance(old4p6)
+mRegisterPluginFactoryInstance(old4p7)
+// ErodeBlur version 4 is kept for backward compatibility (triangle filter, its own thresholds, black outside)
+static CImgErodeBlurPluginFactory<kPluginVersionMajor> old4p5(kPluginIdentifierErodeBlur, kPluginVersionMinor);
+mRegisterPluginFactoryInstance(old4p5)
+
+static CImgBlurPluginFactory<kPluginVersionMajorFIR> p1(kPluginIdentifier, 0);
+static CImgLaplacianPluginFactory<kPluginVersionMajorFIR> p2(kPluginIdentifierLaplacian, 0);
+static CImgChromaBlurPluginFactory<kPluginVersionMajor> p3(kPluginIdentifierChromaBlur, kPluginVersionMinor);
+static CImgBloomPluginFactory<kPluginVersionMajor> p4(kPluginIdentifierBloom, kPluginVersionMinor);
+static CImgErodeBlurPluginFactory<kPluginVersionMajorErodeBlur> p5(kPluginIdentifierErodeBlur, 0);
+static CImgSharpenPluginFactory<kPluginVersionMajorFIR> p6(kPluginIdentifierSharpen, 0);
+static CImgSoftenPluginFactory<kPluginVersionMajorFIR> p7(kPluginIdentifierSoften, 0);
+static CImgEdgeExtendPluginFactory<kPluginVersionMajor> p8(kPluginIdentifierEdgeExtend, kPluginVersionMinorEdgeExtend);
+static CImgEdgeDetectPluginFactory<kPluginVersionMajorEdgeDetect> p9(kPluginIdentifierEdgeDetect, 0);
+mRegisterPluginFactoryInstance(p1)
+mRegisterPluginFactoryInstance(p2)
+mRegisterPluginFactoryInstance(p3)
+mRegisterPluginFactoryInstance(p4)
+mRegisterPluginFactoryInstance(p5)
+mRegisterPluginFactoryInstance(p6)
+mRegisterPluginFactoryInstance(p7)
+mRegisterPluginFactoryInstance(p8)
+mRegisterPluginFactoryInstance(p9)
+
+OFXS_NAMESPACE_ANONYMOUS_EXIT
